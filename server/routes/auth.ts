@@ -1,209 +1,331 @@
 import type Database from "better-sqlite3";
 import { Router } from "express";
 import { getServerConfig } from "../config/env.js";
+import { DEFAULT_ORG_ID } from "../db/sqlite.js";
+import {
+  deriveCapabilitiesForRoles,
+  getAuthContext,
+  getVerifiedIdentity,
+  ORG_WIDE_ROLES,
+  type AuthGuards,
+  type UserAccessRecord,
+} from "../middleware/auth.js";
+import type { RateLimiters } from "../middleware/rate-limit.js";
+import { extractRequestAuditContext } from "../middleware/request-context.js";
+import { validate } from "../middleware/validate.js";
+import type { AuditService } from "../services/audit.js";
+import { authSyncBodySchema } from "../validation/schemas.js";
 
-interface UserAccessSummaryRow {
-  user_id: string;
-  site_id: string;
-  role_id: string;
-  role_name: string;
+interface DbUserRow {
+  id: string;
+  organization_id: string | null;
+  email: string;
+  firstName: string | null;
+  lastName: string | null;
+  status: string;
 }
 
-export function createAuthRouter(db: Database.Database): Router {
+export function createAuthRouter(
+  db: Database.Database,
+  auditService: AuditService,
+  guards: AuthGuards,
+  rateLimiters: RateLimiters
+): Router {
   const router = Router();
 
-  // Sync user from Clerk to local DB (WS-1B will replace with verified Clerk JWT middleware)
-  router.post("/api/auth/sync", (req, res) => {
-    try {
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const id = typeof body.id === "string" ? body.id.trim() : "";
-      const rawEmail = typeof body.email === "string" ? body.email.trim() : "";
-      const normalizedEmail = rawEmail.toLowerCase();
-      const firstName =
-        typeof body.firstName === "string" && body.firstName.trim()
-          ? body.firstName.trim()
-          : null;
-      const lastName =
-        typeof body.lastName === "string" && body.lastName.trim()
-          ? body.lastName.trim()
-          : null;
+  /**
+   * Synchronizes the caller's verified Clerk session with local tenant/RBAC
+   * records (`SEC-01`, `SEC-02`). Never trusts `req.body.email` or `req.body.id`.
+   */
+  router.post(
+    "/api/auth/sync",
+    rateLimiters.authRateLimiter,
+    guards.requireAuthWithProfile,
+    validate({ body: authSyncBodySchema }),
+    async (req, res) => {
+      try {
+        const identity = getVerifiedIdentity(res);
+        const clerkId = identity.clerkUserId.trim();
+        const normalizedEmail = identity.email ? identity.email.trim().toLowerCase() : "";
 
-      if (!id || !normalizedEmail) {
-        return res
-          .status(400)
-          .json({ error: "Missing user data", code: "MISSING_USER_DATA" });
-      }
-
-      const bootstrapAdmins = getServerConfig().bootstrapAdminEmails;
-      const isBootstrapAdmin = bootstrapAdmins.includes(normalizedEmail);
-
-      let user = db
-        .prepare("SELECT * FROM Users WHERE LOWER(email) = ?")
-        .get(normalizedEmail) as any;
-      if (!user) {
-        user = db.prepare("SELECT * FROM Users WHERE id = ?").get(id) as any;
-      }
-
-      if (!user) {
-        if (isBootstrapAdmin) {
-          db.prepare(
-            "INSERT INTO Users (id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?)"
-          ).run(id, normalizedEmail, firstName, lastName, "Active");
-          db.prepare(
-            "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)"
-          ).run(id, "admin", "loc1");
-          user = {
-            id,
-            email: normalizedEmail,
-            firstName,
-            lastName,
-            status: "Active",
-          };
-        } else {
-          return res.status(403).json({
-            error:
-              "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
-            code: "ACCESS_NOT_PROVISIONED",
-          });
-        }
-      } else {
-        if (user.status === "Disabled") {
-          return res.status(403).json({
-            error: "This account has been disabled. Please contact your administrator.",
-            code: "ACCOUNT_DISABLED",
+        if (!clerkId || !normalizedEmail) {
+          return res.status(400).json({
+            error: "Verified email address is required from identity provider.",
+            code: "MISSING_USER_DATA",
           });
         }
 
-        if (String(user.id).includes("placeholder")) {
-          try {
-            const replacePlaceholder = db.transaction(() => {
-              const existingAccess = db
-                .prepare("SELECT role_id, location_id FROM User_Access WHERE user_id = ?")
-                .all(user.id) as Array<{ role_id: string; location_id: string }>;
-              db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(user.id);
-              db.prepare("DELETE FROM Users WHERE id = ?").run(user.id);
+        const firstName = identity.firstName ?? null;
+        const lastName = identity.lastName ?? null;
+
+        const bootstrapAdmins = getServerConfig().bootstrapAdminEmails;
+        // Bootstrap admin provisioning strictly requires a verified Clerk email (DEC-12, SEC-02)
+        const isBootstrapAdmin =
+          identity.emailVerified && bootstrapAdmins.includes(normalizedEmail);
+
+        let user = db
+          .prepare(
+            "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
+          )
+          .get(clerkId) as DbUserRow | undefined;
+
+        if (!user && identity.emailVerified) {
+          user = db
+            .prepare(
+              "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE LOWER(email) = ?"
+            )
+            .get(normalizedEmail) as DbUserRow | undefined;
+        }
+
+        let bootstrapped = false;
+
+        if (!user) {
+          if (isBootstrapAdmin) {
+            const defaultLoc = db
+              .prepare("SELECT id, organization_id FROM Locations WHERE organization_id = ? LIMIT 1")
+              .get(DEFAULT_ORG_ID) as { id: string; organization_id: string } | undefined;
+            const targetOrgId = defaultLoc?.organization_id ?? DEFAULT_ORG_ID;
+            const targetLocId = defaultLoc?.id ?? "loc1";
+
+            db.transaction(() => {
               db.prepare(
-                "INSERT INTO Users (id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?)"
-              ).run(id, normalizedEmail, firstName, lastName, "Active");
-              const insertAccess = db.prepare(
-                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)"
-              );
-              if (existingAccess.length > 0) {
-                for (const row of existingAccess) {
-                  insertAccess.run(id, row.role_id, row.location_id);
-                }
-              } else if (isBootstrapAdmin) {
-                insertAccess.run(id, "admin", "loc1");
-              }
-            });
-            replacePlaceholder();
+                "INSERT OR IGNORE INTO Organizations (id, name, slug, status) VALUES (?, ?, ?, ?)"
+              ).run(targetOrgId, "Default Organization", "default", "active");
+              db.prepare(
+                "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
+              ).run(clerkId, targetOrgId, normalizedEmail, firstName, lastName, "Active");
+              db.prepare(
+                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
+              ).run(clerkId, "admin", targetLocId, targetOrgId);
+            })();
+
             user = {
-              ...user,
-              id,
+              id: clerkId,
+              organization_id: targetOrgId,
               email: normalizedEmail,
               firstName,
               lastName,
               status: "Active",
             };
-          } catch (e) {
-            console.error("[Sync] Error recreating placeholder user:", e);
+            bootstrapped = true;
+          } else {
+            return res.status(403).json({
+              error:
+                "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
+              code: "ACCESS_NOT_PROVISIONED",
+              needsOnboarding: true,
+            });
           }
-        }
+        } else {
+          if (user.status === "Disabled") {
+            return res.status(403).json({
+              error: "This account has been disabled. Please contact your administrator.",
+              code: "ACCOUNT_DISABLED",
+            });
+          }
 
-        if (isBootstrapAdmin) {
-          const hasAdmin = db
-            .prepare(
-              "SELECT COUNT(*) as count FROM User_Access WHERE user_id = ? AND role_id = 'admin'"
-            )
-            .get(user.id) as { count: number };
-          if (hasAdmin.count === 0) {
-            try {
+          // Re-link pre-provisioned / placeholder user records to verified Clerk ID on first login
+          if (user.id !== clerkId) {
+            const isAlreadyLinkedToOtherClerkUser =
+              user.id.startsWith("user_") && !user.id.includes("placeholder");
+            if (isAlreadyLinkedToOtherClerkUser || !identity.emailVerified) {
+              return res.status(403).json({
+                error:
+                  "This email is already linked to another identity. Please contact an administrator.",
+                code: "ACCESS_NOT_PROVISIONED",
+              });
+            }
+
+            const orgId = user.organization_id ?? DEFAULT_ORG_ID;
+            const migrateUserId = db.transaction(() => {
+              const existingAccess = db
+                .prepare(
+                  "SELECT role_id, location_id, organization_id FROM User_Access WHERE user_id = ?"
+                )
+                .all(user!.id) as Array<{
+                role_id: string;
+                location_id: string;
+                organization_id: string | null;
+              }>;
+
+              db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(user!.id);
+              db.prepare("DELETE FROM Users WHERE id = ?").run(user!.id);
               db.prepare(
-                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)"
-              ).run(user.id, "admin", "loc1");
-            } catch (e) {
-              console.error("[Sync] Error granting admin access:", e);
+                "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
+              ).run(
+                clerkId,
+                orgId,
+                normalizedEmail,
+                firstName ?? user!.firstName,
+                lastName ?? user!.lastName,
+                "Active"
+              );
+
+              const insertAccess = db.prepare(
+                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
+              );
+              if (existingAccess.length > 0) {
+                for (const row of existingAccess) {
+                  insertAccess.run(clerkId, row.role_id, row.location_id, row.organization_id ?? orgId);
+                }
+              } else if (isBootstrapAdmin) {
+                insertAccess.run(clerkId, "admin", "loc1", orgId);
+              }
+            });
+            migrateUserId();
+
+            user = {
+              ...user,
+              id: clerkId,
+              organization_id: orgId,
+              email: normalizedEmail,
+              firstName: firstName ?? user.firstName,
+              lastName: lastName ?? user.lastName,
+              status: "Active",
+            };
+          }
+
+          if (isBootstrapAdmin) {
+            const hasAdmin = db
+              .prepare(
+                "SELECT COUNT(*) as count FROM User_Access WHERE user_id = ? AND role_id = 'admin'"
+              )
+              .get(user.id) as { count: number };
+            if (hasAdmin.count === 0) {
+              const orgId = user.organization_id ?? DEFAULT_ORG_ID;
+              const defaultLoc = db
+                .prepare("SELECT id FROM Locations WHERE organization_id = ? LIMIT 1")
+                .get(orgId) as { id: string } | undefined;
+              db.prepare(
+                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
+              ).run(user.id, "admin", defaultLoc?.id ?? "loc1", orgId);
             }
           }
         }
-      }
 
-      const access = db
-        .prepare(
+        const organizationId = user.organization_id ?? DEFAULT_ORG_ID;
+        const access = db
+          .prepare(
+            `
+            SELECT
+              r.id as role_id,
+              r.name as role_name,
+              l.id as location_id,
+              l.name as location_name,
+              COALESCE(l.organization_id, ua.organization_id, ?) as organization_id
+            FROM User_Access ua
+            JOIN Roles r ON ua.role_id = r.id
+            JOIN Locations l ON ua.location_id = l.id
+            WHERE ua.user_id = ?
           `
-        SELECT r.id as role_id, r.name as role_name, l.id as location_id, l.name as location_name
-        FROM User_Access ua
-        JOIN Roles r ON ua.role_id = r.id
-        JOIN Locations l ON ua.location_id = l.id
-        WHERE ua.user_id = ?
-      `
-        )
-        .all(user.id) as any[];
+          )
+          .all(organizationId, user.id) as UserAccessRecord[];
 
-      if (isBootstrapAdmin && !access.find((a) => a.role_id === "admin")) {
-        const defaultLoc = db
-          .prepare("SELECT id, name FROM Locations LIMIT 1")
-          .get() as { id: string; name: string } | undefined;
-        access.push({
-          role_id: "admin",
-          role_name: "Super Admin",
-          location_id: defaultLoc?.id ?? "loc1",
-          location_name: defaultLoc?.name ?? "Primary Facility",
+        if (access.length === 0 && !isBootstrapAdmin) {
+          return res.status(403).json({
+            error:
+              "Your account has no active workspace role assignments. Please contact an administrator.",
+            code: "ACCESS_NOT_PROVISIONED",
+            needsOnboarding: true,
+          });
+        }
+
+        const resolvedOrgId = access[0]?.organization_id ?? organizationId;
+        const roles = Array.from(new Set(access.map((a) => a.role_id)));
+        const capabilities = deriveCapabilitiesForRoles(roles);
+        const isOrgWide = roles.some((roleId) => ORG_WIDE_ROLES.has(roleId));
+
+        const facilities = isOrgWide
+          ? (db
+              .prepare("SELECT id, name, type FROM Locations WHERE organization_id = ?")
+              .all(resolvedOrgId) as Array<{ id: string; name: string; type: string | null }>)
+          : Array.from(
+              new Map(
+                access.map((a) => [a.location_id, { id: a.location_id, name: a.location_name }])
+              ).values()
+            );
+
+        const reqAudit = extractRequestAuditContext(req);
+        await auditService.record({
+          actorId: user.id,
+          organizationId: resolvedOrgId,
+          facilityId: facilities[0]?.id ?? null,
+          resourceType: "auth",
+          resourceId: user.id,
+          action: bootstrapped ? "BOOTSTRAP_ADMIN_PROVISIONED" : "USER_AUTH_SYNCED",
+          ipAddress: reqAudit.ipAddress,
+          userAgent: reqAudit.userAgent,
+          metadata: { roles, emailVerified: identity.emailVerified },
+        });
+
+        res.json({
+          ...user,
+          clerk_user_id: clerkId,
+          organization_id: resolvedOrgId,
+          needsOnboarding: false,
+          roles,
+          capabilities,
+          facilities,
+          access,
+        });
+      } catch (error: unknown) {
+        console.error("[Sync] Critical error:", error);
+        res.status(500).json({
+          error: "Internal server error during synchronization",
+          code: "SYNC_ERROR",
+          details: error instanceof Error ? error.message : String(error),
         });
       }
-
-      res.json({ ...user, access });
-    } catch (error: any) {
-      console.error("[Sync] Critical error:", error);
-      res.status(500).json({
-        error: "Internal server error during synchronization",
-        code: "SYNC_ERROR",
-        details: error instanceof Error ? error.message : String(error),
-      });
     }
-  });
+  );
 
-  // Get user data for auth context
-  router.get("/api/auth/user-data", (req, res) => {
-    try {
-      const clerkId =
-        typeof req.query.clerk_id === "string" ? req.query.clerk_id : undefined;
+  /**
+   * Returns the authenticated user's verified tenant, facility, role, and
+   * capability context. Rejects attempts to spoof another `clerk_id` (`SEC-02`).
+   */
+  router.get(
+    "/api/auth/user-data",
+    rateLimiters.authRateLimiter,
+    guards.requireAuth,
+    guards.requireTenant,
+    (req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const requestedClerkId =
+          typeof req.query.clerk_id === "string" ? req.query.clerk_id.trim() : "";
 
-      if (!clerkId) {
-        return res.status(400).json({ error: "clerk_id is required" });
+        if (
+          requestedClerkId &&
+          requestedClerkId !== authContext.clerkUserId &&
+          requestedClerkId !== authContext.userId
+        ) {
+          return res.status(403).json({
+            error: "Cannot query another user's account context.",
+            code: "FORBIDDEN_IDENTITY",
+          });
+        }
+
+        const primaryAccess = authContext.access[0];
+
+        res.json({
+          user_id: authContext.userId,
+          clerk_user_id: authContext.clerkUserId,
+          email: authContext.email,
+          organization_id: authContext.organizationId,
+          site_id: authContext.facilityId,
+          facility_ids: authContext.facilityIds,
+          role_id: primaryAccess?.role_id ?? authContext.roles[0] ?? null,
+          role: primaryAccess?.role_name ?? null,
+          roles: authContext.roles,
+          capabilities: authContext.capabilities,
+          access: authContext.access,
+        });
+      } catch (error) {
+        console.error("GET /api/auth/user-data error:", error);
+        res.status(500).json({ error: "Failed to fetch user data", code: "USER_DATA_ERROR" });
       }
-
-      const userData = db
-        .prepare(
-          `
-        SELECT
-          ua.user_id,
-          ua.location_id as site_id,
-          ua.role_id,
-          r.name as role_name
-        FROM User_Access ua
-        JOIN Roles r ON ua.role_id = r.id
-        WHERE ua.user_id = ?
-        LIMIT 1
-      `
-        )
-        .get(clerkId) as UserAccessSummaryRow | undefined;
-
-      if (!userData) {
-        return res.status(404).json({ error: "User not found" });
-      }
-
-      res.json({
-        user_id: userData.user_id,
-        site_id: userData.site_id,
-        role_id: userData.role_id,
-        role: userData.role_name,
-      });
-    } catch (error) {
-      console.error("GET /api/auth/user-data error:", error);
-      res.status(500).json({ error: "Failed to fetch user data" });
     }
-  });
+  );
 
   return router;
 }

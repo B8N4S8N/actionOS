@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useUser, useAuth } from "@clerk/clerk-react";
 import { useNavigate } from "react-router-dom";
 import { AlertTriangle, Home, Loader2, LogOut, RefreshCw } from "lucide-react";
-import { useAuthSafe } from "../contexts/AuthContext";
+import { useAuthSafe, type SyncedUserPayload } from "../contexts/AuthContext";
+import { apiFetch } from "../lib/api";
 
 interface RoutingErrorState {
   badge: string;
@@ -30,7 +31,18 @@ function parseSyncError(status: number, bodyText: string): RoutingErrorState {
   }
 
   const isHtmlResponse = /^<!doctype html|^<html/i.test(trimmed);
-  const safePlainText = !isHtmlResponse && trimmed.length > 0 && trimmed.length <= 240 ? trimmed : undefined;
+  const safePlainText =
+    !isHtmlResponse && trimmed.length > 0 && trimmed.length <= 240 ? trimmed : undefined;
+
+  if (status === 401) {
+    return {
+      badge: "Session Expired (401)",
+      message:
+        parsedError ||
+        "Your authentication session could not be verified. Please retry or sign in again.",
+      hint: "Sign out below to start a fresh sign-in session.",
+    };
+  }
 
   if (status === 403) {
     return {
@@ -66,7 +78,7 @@ function parseSyncError(status: number, bodyText: string): RoutingErrorState {
 export default function RoleRouter() {
   const { isLoaded, isSignedIn, user } = useUser();
   const { getToken, sessionId, signOut } = useAuth();
-  const { refreshUserData } = useAuthSafe();
+  const { applySyncedUser, refreshUserData } = useAuthSafe();
   const navigate = useNavigate();
   const [error, setError] = useState<RoutingErrorState | null>(null);
   const [isSigningOut, setIsSigningOut] = useState(false);
@@ -113,33 +125,23 @@ export default function RoleRouter() {
 
         if (isCancelled) return;
 
-        const primaryEmail = user?.primaryEmailAddress?.emailAddress;
-        if (!user?.id || !primaryEmail) {
-          console.error("Missing user data from Clerk");
+        if (!token) {
           setError({
-            badge: "Account Information Missing",
-            message: "Missing user email address. Please ensure your account has a verified email.",
-            hint: "Sign out below to try a different account.",
+            badge: "Session Token Missing",
+            message: "Unable to acquire a valid session token from Clerk.",
+            hint: "Retry authentication or sign out to sign in again.",
           });
           return;
         }
 
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-        };
-        if (token) {
-          headers["Authorization"] = `Bearer ${token}`;
-        }
-
-        const res = await fetch("/api/auth/sync", {
+        // Identity and email are derived strictly server-side from the verified Clerk JWT.
+        const res = await apiFetch("/api/auth/sync", {
           method: "POST",
-          headers,
-          body: JSON.stringify({
-            id: user.id,
-            email: primaryEmail,
-            firstName: user.firstName,
-            lastName: user.lastName,
-          }),
+          token,
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({}),
           signal: controller.signal,
         });
 
@@ -147,29 +149,26 @@ export default function RoleRouter() {
         if (isCancelled) return;
 
         if (res.ok) {
-          const dbUser = await res.json();
-          console.log("Sync successful, user data:", dbUser);
+          const dbUser = (await res.json()) as SyncedUserPayload;
+          applySyncedUser(dbUser);
           void refreshUserData();
-          const roles = dbUser.access?.map((a: any) => a.role_id) || [];
-          console.log("User roles:", roles);
+
+          const roles =
+            Array.isArray(dbUser.roles) && dbUser.roles.length > 0
+              ? dbUser.roles
+              : dbUser.access?.map((a) => a.role_id) || [];
 
           if (roles.includes("admin") || roles.includes("director")) {
-            console.log("Navigating to /admin");
             navigate("/admin", { replace: true });
           } else if (roles.includes("case_manager")) {
-            console.log("Navigating to /case-manager");
             navigate("/case-manager", { replace: true });
           } else if (roles.includes("hr")) {
-            console.log("Navigating to /hr");
             navigate("/hr", { replace: true });
           } else if (roles.includes("outreach")) {
-            console.log("Navigating to /outreach");
             navigate("/outreach", { replace: true });
           } else if (roles.includes("facilities")) {
-            console.log("Navigating to /dashboard");
             navigate("/dashboard", { replace: true });
           } else {
-            console.log("Navigating to /client");
             navigate("/client", { replace: true });
           }
         } else {
@@ -203,7 +202,17 @@ export default function RoleRouter() {
       isCancelled = true;
       controller.abort();
     };
-  }, [isLoaded, isSignedIn, user, navigate, getToken, sessionId, retryCount, refreshUserData]);
+  }, [
+    isLoaded,
+    isSignedIn,
+    user,
+    navigate,
+    getToken,
+    sessionId,
+    retryCount,
+    applySyncedUser,
+    refreshUserData,
+  ]);
 
   const handleRetry = useCallback(() => {
     lastAttemptKey.current = null;

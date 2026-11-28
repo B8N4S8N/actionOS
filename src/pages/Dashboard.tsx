@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { format } from "date-fns";
 import { Activity, AlertCircle, CheckCircle2, Clock, MapPin, MessageSquare, ShieldAlert, Users, Loader2 } from "lucide-react";
 import { useAuthSafe } from "../contexts/AuthContext";
+import { apiFetch } from "../lib/api";
 import PageHeader from "../components/PageHeader";
 
 export default function Dashboard() {
@@ -18,17 +19,20 @@ export default function Dashboard() {
     const fetchData = async () => {
       try {
         setIsLoading(true);
+        const query = siteId ? `?site_id=${encodeURIComponent(siteId)}` : "";
         const [logsRes, tasksRes, incidentsRes, occupancyRes] = await Promise.all([
-          fetch(`/api/logs?site_id=${siteId}`),
-          fetch(`/api/tasks?site_id=${siteId}`),
-          fetch(`/api/incidents?site_id=${siteId}`),
-          fetch(`/api/occupancy?site_id=${siteId}`)
+          apiFetch(`/api/logs${query}`),
+          apiFetch(`/api/tasks${query}`),
+          apiFetch(`/api/incidents${query}`),
+          apiFetch(`/api/occupancy${query}`)
         ]);
         
-        const logsData = await logsRes.json();
-        const tasksData = await tasksRes.json();
-        const incidentsData = await incidentsRes.json();
-        const occupancyData = await occupancyRes.json();
+        const logsData = logsRes.ok ? await logsRes.json() : { logs: [] };
+        const tasksData = tasksRes.ok ? await tasksRes.json() : { tasks: [] };
+        const incidentsData = incidentsRes.ok ? await incidentsRes.json() : { incidents: [] };
+        const occupancyData = occupancyRes.ok
+          ? await occupancyRes.json()
+          : { total: 0, occupied: 0, available: 0 };
         
         setLogs(logsData.logs || []);
         setTasks(tasksData.tasks || []);
@@ -45,7 +49,7 @@ export default function Dashboard() {
     };
     
     fetchData();
-  }, []);
+  }, [siteId]);
   
   const generateBriefing = (logs: any[], tasks: any[], incidents: any[], occupancy: any) => {
     const openTasks = tasks.filter(t => t.status === 'Open');

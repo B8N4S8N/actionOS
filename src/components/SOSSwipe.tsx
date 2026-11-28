@@ -2,9 +2,10 @@ import { useState } from "react";
 import { motion, useDragControls, AnimatePresence } from "motion/react";
 import { ShieldAlert, ChevronRight, X, AlertTriangle, Loader2 } from "lucide-react";
 import { useAuthSafe } from "../contexts/AuthContext";
+import { apiFetch } from "../lib/api";
 
 export default function SOSSwipe() {
-  const { userId, siteId } = useAuthSafe();
+  const { siteId } = useAuthSafe();
   const [isOpen, setIsOpen] = useState(false);
   const [isTriggered, setIsTriggered] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
@@ -25,12 +26,11 @@ export default function SOSSwipe() {
     setError(null);
     
     try {
-      const response = await fetch("/api/sos", {
+      const response = await apiFetch("/api/sos", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           site_id: siteId,
-          user_id: userId,
           severity_level: "HIGH",
           location_description: "Triggered via SOS button"
         })

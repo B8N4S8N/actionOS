@@ -2,9 +2,10 @@ import { useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { Mic, Camera, Type, Send, X, Loader2 } from "lucide-react";
 import { useAuthSafe } from "../contexts/AuthContext";
+import { apiFetch } from "../lib/api";
 
 export default function ActionButton() {
-  const { userId, siteId } = useAuthSafe();
+  const { siteId } = useAuthSafe();
   const [isOpen, setIsOpen] = useState(false);
   const [mode, setMode] = useState<"text" | null>(null);
   const [input, setInput] = useState("");
@@ -16,11 +17,10 @@ export default function ActionButton() {
     
     setIsProcessing(true);
     try {
-      const res = await fetch("/api/action", {
+      const res = await apiFetch("/api/action", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          user_id: userId,
           site_id: siteId,
           text: input,
           imageBase64: null
