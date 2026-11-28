@@ -30,12 +30,13 @@ export function extractRequestAuditContext(req: Request): RequestAuditContext {
   const locals = (req.res?.locals ?? {}) as Record<string, unknown>;
   const authContext = (locals.authContext ?? {}) as {
     actorId?: string;
+    userId?: string;
     organizationId?: string;
-    facilityId?: string;
+    facilityId?: string | null;
   };
 
   return {
-    actorId: authContext.actorId ?? null,
+    actorId: authContext.actorId ?? authContext.userId ?? null,
     organizationId: authContext.organizationId ?? null,
     facilityId: authContext.facilityId ?? null,
     ipAddress,

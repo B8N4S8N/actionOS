@@ -6,6 +6,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import handler, { createApp, resetServerlessApp } from "../../server";
 import { resolveSqliteDbPath } from "../../server/config/env";
 import { isValidUuid } from "../../server/db/postgres";
+import { createTokenAuthVerifier, seedUserWithAccess } from "../helpers/test-auth";
+
+const ADMIN_IDENTITY = {
+  clerkUserId: "user_modular_admin",
+  email: "admin@example.org",
+  emailVerified: true,
+  firstName: "Modular",
+  lastName: "Admin",
+};
 
 describe("Modular Express app and repaired admin/audit routes", () => {
   const openDbs: Database.Database[] = [];
@@ -23,8 +32,16 @@ describe("Modular Express app and repaired admin/audit routes", () => {
       databaseUrl: null,
       enableVite: false,
       serveStatic: false,
+      authVerifier: createTokenAuthVerifier({ "admin-tok": ADMIN_IDENTITY }),
     });
-    openDbs.push(app.locals.db as Database.Database);
+    const db = app.locals.db as Database.Database;
+    openDbs.push(db);
+    seedUserWithAccess(db, {
+      id: ADMIN_IDENTITY.clerkUserId,
+      email: ADMIN_IDENTITY.email,
+      roleId: "admin",
+      locationId: "loc1",
+    });
     return app;
   }
 
@@ -35,7 +52,9 @@ describe("Modular Express app and repaired admin/audit routes", () => {
     const fkEnabled = db.pragma("foreign_keys", { simple: true });
     expect(fkEnabled).toBe(1);
 
-    const locationsRes = await request(app).get("/api/admin/locations");
+    const locationsRes = await request(app)
+      .get("/api/admin/locations")
+      .set("Authorization", "Bearer admin-tok");
     expect(locationsRes.status).toBe(200);
     expect(locationsRes.body.length).toBeGreaterThan(0);
 
@@ -43,11 +62,12 @@ describe("Modular Express app and repaired admin/audit routes", () => {
     expect(serialized).not.toMatch(/ARCHES|MWVCAA/i);
   });
 
-  it("creates users and locations with UUIDs and records append-only audit logs without crashing (DATA-02)", async () => {
+  it("creates users and locations with UUIDs and records append-only audit logs with verified actorId (DATA-02)", async () => {
     const app = await createTestApp();
 
     const locRes = await request(app)
       .post("/api/admin/locations")
+      .set("Authorization", "Bearer admin-tok")
       .set("User-Agent", "WS1A-Integration-Test")
       .set("X-Forwarded-For", "198.51.100.42")
       .send({ name: "Eastside Annex", address: "500 Oak St", type: "Shelter" });
@@ -58,6 +78,7 @@ describe("Modular Express app and repaired admin/audit routes", () => {
 
     const userRes = await request(app)
       .post("/api/admin/users")
+      .set("Authorization", "Bearer admin-tok")
       .set("User-Agent", "WS1A-Integration-Test")
       .send({
         email: "ops@example.org",
@@ -71,7 +92,9 @@ describe("Modular Express app and repaired admin/audit routes", () => {
     expect(userRes.body.success).toBe(true);
     expect(isValidUuid(userRes.body.id)).toBe(true);
 
-    const auditRes = await request(app).get("/api/admin/audit-logs");
+    const auditRes = await request(app)
+      .get("/api/admin/audit-logs")
+      .set("Authorization", "Bearer admin-tok");
     expect(auditRes.status).toBe(200);
     expect(Array.isArray(auditRes.body.logs)).toBe(true);
     expect(auditRes.body.logs).toHaveLength(2);
@@ -83,6 +106,7 @@ describe("Modular Express app and repaired admin/audit routes", () => {
     const locAudit = auditRes.body.logs.find(
       (l: { action: string }) => l.action === "LOCATION_CREATED"
     );
+    expect(locAudit.actorId).toBe(ADMIN_IDENTITY.clerkUserId);
     expect(locAudit.resourceType).toBe("facility");
     expect(locAudit.resourceId).toBe(locRes.body.id);
     expect(locAudit.ipAddress).toBe("198.51.100.42");
@@ -90,79 +114,114 @@ describe("Modular Express app and repaired admin/audit routes", () => {
     expect(locAudit.metadata).toMatchObject({ name: "Eastside Annex", type: "Shelter" });
   });
 
-  it("rolls back user creation atomically if User_Access FK fails (no partial write)", async () => {
+  it("rejects invalid role and nonexistent location cleanly without partial writes", async () => {
     const app = await createTestApp();
 
-    const badUserRes = await request(app).post("/api/admin/users").send({
-      email: "broken@example.org",
-      firstName: "Bad",
-      lastName: "Role",
-      role_id: "nonexistent_role",
-      location_id: "loc1",
-    });
+    const badRoleRes = await request(app)
+      .post("/api/admin/users")
+      .set("Authorization", "Bearer admin-tok")
+      .send({
+        email: "broken@example.org",
+        firstName: "Bad",
+        lastName: "Role",
+        role_id: "nonexistent_role",
+        location_id: "loc1",
+      });
 
-    expect(badUserRes.status).toBe(500);
+    expect(badRoleRes.status).toBe(400);
+    expect(badRoleRes.body.code).toBe("VALIDATION_ERROR");
 
-    const usersRes = await request(app).get("/api/admin/users");
+    const badLocRes = await request(app)
+      .post("/api/admin/users")
+      .set("Authorization", "Bearer admin-tok")
+      .send({
+        email: "broken-loc@example.org",
+        firstName: "Bad",
+        lastName: "Loc",
+        role_id: "facilities",
+        location_id: "nonexistent_loc",
+      });
+
+    expect(badLocRes.status).toBe(404);
+    expect(badLocRes.body.code).toBe("FACILITY_NOT_FOUND");
+
+    const usersRes = await request(app)
+      .get("/api/admin/users")
+      .set("Authorization", "Bearer admin-tok");
     expect(usersRes.status).toBe(200);
     expect(
       usersRes.body.find((u: { email: string }) => u.email === "broken@example.org")
+    ).toBeUndefined();
+    expect(
+      usersRes.body.find((u: { email: string }) => u.email === "broken-loc@example.org")
     ).toBeUndefined();
   });
 
   it("preserves existing operational endpoints across inventory, clients, rooms, occupancy, and SOS", async () => {
     const app = await createTestApp();
 
-    const itemRes = await request(app).post("/api/inventory").send({
-      location_id: "loc1",
-      category: "Facility",
-      item_name: "Blankets",
-      quantity: 20,
-      unit: "each",
-      updated_by: "staff_1",
-    });
+    const itemRes = await request(app)
+      .post("/api/inventory")
+      .set("Authorization", "Bearer admin-tok")
+      .send({
+        location_id: "loc1",
+        category: "Facility",
+        item_name: "Blankets",
+        quantity: 20,
+        unit: "each",
+      });
     expect(itemRes.status).toBe(200);
     expect(isValidUuid(itemRes.body.id)).toBe(true);
 
     const txRes = await request(app)
       .post("/api/inventory/transaction")
+      .set("Authorization", "Bearer admin-tok")
       .send({
-        staff_id: "staff_1",
         type: "OUT",
         items: [{ id: itemRes.body.id, quantity_change: 5 }],
       });
     expect(txRes.status).toBe(200);
 
-    const invListRes = await request(app).get("/api/inventory?location_id=loc1");
+    const invListRes = await request(app)
+      .get("/api/inventory?location_id=loc1")
+      .set("Authorization", "Bearer admin-tok");
     expect(invListRes.status).toBe(200);
     expect(invListRes.body[0].quantity).toBe(15);
 
     const roomRes = await request(app)
       .post("/api/locations/loc1/rooms")
+      .set("Authorization", "Bearer admin-tok")
       .send({ room_number: "101", capacity: 2 });
     expect(roomRes.status).toBe(200);
 
     const clientRes = await request(app)
       .post("/api/clients")
+      .set("Authorization", "Bearer admin-tok")
       .send({ firstName: "Alex", lastName: "Taylor" });
     expect(clientRes.status).toBe(200);
 
     const assignRes = await request(app)
       .post(`/api/clients/${clientRes.body.id}/assign`)
+      .set("Authorization", "Bearer admin-tok")
       .send({ location_id: "loc1", room_id: roomRes.body.id });
     expect(assignRes.status).toBe(200);
 
-    const occRes = await request(app).get("/api/occupancy?site_id=loc1");
+    const occRes = await request(app)
+      .get("/api/occupancy?site_id=loc1")
+      .set("Authorization", "Bearer admin-tok");
     expect(occRes.status).toBe(200);
     expect(occRes.body).toMatchObject({ total: 1, occupied: 1, available: 0, site_id: "loc1" });
 
     const sosRes = await request(app)
       .post("/api/sos")
+      .set("Authorization", "Bearer admin-tok")
       .send({ site_id: "loc1", severity: "HIGH", location_description: "Front Desk" });
     expect(sosRes.status).toBe(200);
     expect(isValidUuid(sosRes.body.id)).toBe(true);
 
-    const incRes = await request(app).get("/api/incidents?site_id=loc1");
+    const incRes = await request(app)
+      .get("/api/incidents?site_id=loc1")
+      .set("Authorization", "Bearer admin-tok");
     expect(incRes.status).toBe(200);
     expect(incRes.body.incidents).toHaveLength(1);
   });

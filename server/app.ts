@@ -1,8 +1,15 @@
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
+import helmet from "helmet";
 import path from "path";
 import { getServerConfig } from "./config/env.js";
 import { getPostgresDb, type PostgresDb } from "./db/postgres.js";
 import { initDatabase } from "./db/sqlite.js";
+import {
+  createAuthGuards,
+  createClerkSessionMiddleware,
+  type AuthVerifier,
+} from "./middleware/auth.js";
+import { createRateLimiters, type RateLimitOptions } from "./middleware/rate-limit.js";
 import { registerRoutes } from "./routes/index.js";
 import { createAuditService, type AuditService } from "./services/audit.js";
 
@@ -12,6 +19,15 @@ export interface CreateAppOptions {
   enableVite?: boolean;
   serveStatic?: boolean;
   seedDefaults?: boolean;
+  /**
+   * Optional verifier injected in unit/integration tests to verify requests
+   * without calling live Clerk APIs. Never weakens production defaults when omitted.
+   */
+  authVerifier?: AuthVerifier;
+  /**
+   * Optional rate limiter overrides (used by tests to verify 429 behavior).
+   */
+  rateLimit?: RateLimitOptions;
 }
 
 export async function createApp(options: CreateAppOptions = {}): Promise<express.Express> {
@@ -33,13 +49,96 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   });
 
   const app = express();
+  app.set("trust proxy", 1);
+
   app.locals.db = sqliteDb;
   app.locals.postgresDb = postgresDb;
   app.locals.auditService = auditService;
 
+  app.use(
+    helmet({
+      crossOriginEmbedderPolicy: false,
+      contentSecurityPolicy: config.isProduction
+        ? {
+            directives: {
+              defaultSrc: ["'self'"],
+              scriptSrc: [
+                "'self'",
+                "https://*.clerk.accounts.dev",
+                "https://*.clerk.com",
+                "https://challenges.cloudflare.com",
+              ],
+              styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+              fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
+              imgSrc: [
+                "'self'",
+                "data:",
+                "blob:",
+                "https://img.clerk.com",
+                "https://images.clerk.dev",
+                "https://*.clerk.com",
+              ],
+              connectSrc: [
+                "'self'",
+                "https://*.clerk.accounts.dev",
+                "https://*.clerk.com",
+                "https://clerk-telemetry.com",
+              ],
+              frameSrc: [
+                "'self'",
+                "https://*.clerk.accounts.dev",
+                "https://*.clerk.com",
+                "https://challenges.cloudflare.com",
+              ],
+              workerSrc: ["'self'", "blob:"],
+            },
+          }
+        : false,
+    })
+  );
+
   app.use(express.json({ limit: "10mb" }));
 
-  registerRoutes(app, { db: sqliteDb, auditService });
+  const rateLimiters = createRateLimiters(options.rateLimit);
+  app.use("/api", rateLimiters.apiRateLimiter);
+  app.use(createClerkSessionMiddleware(options.authVerifier));
+
+  const guards = createAuthGuards({
+    db: sqliteDb,
+    authVerifier: options.authVerifier,
+  });
+
+  registerRoutes(app, { db: sqliteDb, auditService, guards, rateLimiters });
+
+  // Return structured 404 JSON for unmatched /api/* endpoints
+  app.use("/api", (_req, res) => {
+    res.status(404).json({
+      error: "API endpoint not found.",
+      code: "NOT_FOUND",
+    });
+  });
+
+  // Handle malformed JSON bodies and unexpected API errors cleanly
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (
+      err instanceof SyntaxError &&
+      "status" in err &&
+      (err as { status?: number }).status === 400
+    ) {
+      return res.status(400).json({
+        error: "Malformed JSON request body.",
+        code: "VALIDATION_ERROR",
+      });
+    }
+    if (req.path.startsWith("/api")) {
+      console.error("[API] Unhandled error:", err);
+      return res.status(500).json({
+        error: "Internal server error.",
+        code: "INTERNAL_ERROR",
+      });
+    }
+    return next(err);
+  });
 
   const shouldEnableVite =
     options.enableVite ?? (!config.isProduction && !config.isTest && !config.isVercel);

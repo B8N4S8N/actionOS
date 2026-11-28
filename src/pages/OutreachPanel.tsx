@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { motion } from "motion/react";
 import { Mic, Sparkles, MapPin } from "lucide-react";
+import { apiFetch } from "../lib/api";
 
 export default function OutreachPanel() {
   const [outreachInteractions, setOutreachInteractions] = useState([]);
@@ -9,7 +10,10 @@ export default function OutreachPanel() {
   const [isProcessingOutreach, setIsProcessingOutreach] = useState(false);
 
   useEffect(() => {
-    fetch("/api/outreach").then(r => r.json()).then(setOutreachInteractions);
+    apiFetch("/api/outreach")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((data) => setOutreachInteractions(Array.isArray(data) ? data : []))
+      .catch(() => {});
   }, []);
 
   const handleOutreachSubmit = async (e: React.FormEvent) => {
@@ -17,7 +21,7 @@ export default function OutreachPanel() {
     if (!outreachNote) return;
     setIsProcessingOutreach(true);
     try {
-      const res = await fetch("/api/outreach/ai-log", {
+      const res = await apiFetch("/api/outreach/ai-log", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ note: outreachNote, location_desc: outreachLocation })
@@ -25,7 +29,9 @@ export default function OutreachPanel() {
       if (res.ok) {
         setOutreachNote("");
         setOutreachLocation("");
-        fetch("/api/outreach").then(r => r.json()).then(setOutreachInteractions);
+        apiFetch("/api/outreach")
+          .then((r) => (r.ok ? r.json() : []))
+          .then((data) => setOutreachInteractions(Array.isArray(data) ? data : []));
       }
     } finally {
       setIsProcessingOutreach(false);

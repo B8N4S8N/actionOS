@@ -7,12 +7,14 @@ import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import handler, {
   createApp,
+  getServerlessApp,
   initDatabase,
   resetServerlessApp,
   resolveDatabasePath,
 } from "../../server";
+import { createTokenAuthVerifier } from "../helpers/test-auth";
 
-describe("Serverless initialization and /api/auth/sync", () => {
+describe("Serverless initialization and verified /api/auth/sync", () => {
   const originalVercel = process.env.VERCEL;
   const originalVercelEnv = process.env.VERCEL_ENV;
   const originalDbPath = process.env.ACTIONOS_DB_PATH;
@@ -86,12 +88,32 @@ describe("Serverless initialization and /api/auth/sync", () => {
     expect(row.count).toBeGreaterThan(0);
   });
 
-  it("serves /api/health and /api/auth/sync through the default serverless handler with BOOTSTRAP_ADMIN_EMAILS", async () => {
+  it("serves /api/health publicly and enforces verified auth on /api/auth/sync through serverless handler", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "actionos-serverless-"));
     tempDirs.push(tempDir);
     process.env.VERCEL = "1";
     process.env.ACTIONOS_DB_PATH = path.join(tempDir, "actionos.db");
     process.env.BOOTSTRAP_ADMIN_EMAILS = "rykwonfeezy@gmail.com";
+
+    // Prime serverless app with a clean test verifier (simulating verified Clerk JWTs)
+    await getServerlessApp({
+      authVerifier: createTokenAuthVerifier({
+        "ryan-tok": {
+          clerkUserId: "user_clerk_ryan",
+          email: "rykwonfeezy@gmail.com",
+          emailVerified: true,
+          firstName: "Ryan",
+          lastName: "Fortin",
+        },
+        "ryan-upper-tok": {
+          clerkUserId: "user_clerk_ryan",
+          email: "Rykwonfeezy@Gmail.com",
+          emailVerified: true,
+          firstName: "Ryan",
+          lastName: "Fortin",
+        },
+      }),
+    });
 
     const server = http.createServer((req, res) => {
       void handler(req, res);
@@ -101,30 +123,34 @@ describe("Serverless initialization and /api/auth/sync", () => {
     expect(healthRes.status).toBe(200);
     expect(healthRes.body).toEqual({ status: "ok" });
 
+    // Unauthenticated sync must fail with 401
+    const unauthSyncRes = await request(server)
+      .post("/api/auth/sync")
+      .send({ id: "user_clerk_ryan", email: "rykwonfeezy@gmail.com" });
+    expect(unauthSyncRes.status).toBe(401);
+    expect(unauthSyncRes.body.code).toBe("UNAUTHENTICATED");
+
+    // Verified sync bootstraps admin cleanly without trusting body fields
     const syncRes = await request(server)
       .post("/api/auth/sync")
-      .send({
-        id: "user_clerk_ryan",
-        email: "rykwonfeezy@gmail.com",
-        firstName: "Ryan",
-        lastName: "Fortin",
-      });
+      .set("Authorization", "Bearer ryan-tok")
+      .send({});
 
     expect(syncRes.status).toBe(200);
     expect(syncRes.body.email).toBe("rykwonfeezy@gmail.com");
+    expect(syncRes.body.needsOnboarding).toBe(false);
+    expect(syncRes.body.organization_id).toBeTruthy();
+    expect(syncRes.body.roles).toContain("admin");
+    expect(syncRes.body.capabilities).toContain("users:write");
     expect(syncRes.body.access).toEqual(
       expect.arrayContaining([expect.objectContaining({ role_id: "admin" })])
     );
 
-    // Re-syncing with different email casing should succeed idempotently without a 500
+    // Re-syncing with different email casing succeeds idempotently without a 500
     const resyncRes = await request(server)
       .post("/api/auth/sync")
-      .send({
-        id: "user_clerk_ryan",
-        email: "Rykwonfeezy@Gmail.com",
-        firstName: "Ryan",
-        lastName: "Fortin",
-      });
+      .set("Authorization", "Bearer ryan-upper-tok")
+      .send({});
 
     expect(resyncRes.status).toBe(200);
     expect(resyncRes.body.access).toEqual(
@@ -132,39 +158,77 @@ describe("Serverless initialization and /api/auth/sync", () => {
     );
   });
 
-  it("returns structured 403 ACCESS_NOT_PROVISIONED for unprovisioned emails instead of crashing with 500", async () => {
-    const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
+  it("returns structured 403 ACCESS_NOT_PROVISIONED with needsOnboarding: true for unprovisioned verified emails", async () => {
+    const app = await createApp({
+      dbPath: ":memory:",
+      enableVite: false,
+      serveStatic: false,
+      authVerifier: createTokenAuthVerifier({
+        "visitor-tok": {
+          clerkUserId: "user_unknown_1",
+          email: "new.visitor@example.org",
+          emailVerified: true,
+          firstName: "New",
+          lastName: "Visitor",
+        },
+      }),
+    });
     openDatabases.push(app.locals.db as Database.Database);
 
     const res = await request(app)
       .post("/api/auth/sync")
-      .send({
-        id: "user_unknown_1",
-        email: "new.visitor@example.org",
-        firstName: "New",
-        lastName: "Visitor",
-      });
+      .set("Authorization", "Bearer visitor-tok")
+      .send({});
 
     expect(res.status).toBe(403);
     expect(res.body.code).toBe("ACCESS_NOT_PROVISIONED");
+    expect(res.body.needsOnboarding).toBe(true);
     expect(res.body.error).toMatch(/not authorized|administrator/i);
   });
 
-  it("returns 400 when required user fields are missing", async () => {
-    const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
+  it("returns 400 MISSING_USER_DATA when verified identity has no email", async () => {
+    const app = await createApp({
+      dbPath: ":memory:",
+      enableVite: false,
+      serveStatic: false,
+      authVerifier: createTokenAuthVerifier({
+        "no-email-tok": {
+          clerkUserId: "user_no_email",
+          email: null,
+          emailVerified: false,
+          firstName: null,
+          lastName: null,
+        },
+      }),
+    });
     openDatabases.push(app.locals.db as Database.Database);
 
-    const res = await request(app).post("/api/auth/sync").send({});
+    const res = await request(app)
+      .post("/api/auth/sync")
+      .set("Authorization", "Bearer no-email-tok")
+      .send({});
     expect(res.status).toBe(400);
     expect(res.body.code).toBe("MISSING_USER_DATA");
   });
 
-  it("replaces placeholder user ID cleanly on first sync while preserving access", async () => {
-    const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
+  it("replaces placeholder user ID cleanly on first verified sync while preserving access", async () => {
+    const app = await createApp({
+      dbPath: ":memory:",
+      enableVite: false,
+      serveStatic: false,
+      authVerifier: createTokenAuthVerifier({
+        "placeholder-tok": {
+          clerkUserId: "user_clerk_placeholder_replaced",
+          email: "admin.placeholder@example.org",
+          emailVerified: true,
+          firstName: "Admin",
+          lastName: "User",
+        },
+      }),
+    });
     const db = app.locals.db as Database.Database;
     openDatabases.push(db);
 
-    // Seed a placeholder admin record (DEC-12: no hardcoded personal emails in boot)
     db.prepare(
       "INSERT INTO Users (id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?)"
     ).run("super_admin_placeholder", "admin.placeholder@example.org", "Admin", "User", "Active");
@@ -174,12 +238,8 @@ describe("Serverless initialization and /api/auth/sync", () => {
 
     const res = await request(app)
       .post("/api/auth/sync")
-      .send({
-        id: "user_clerk_placeholder_replaced",
-        email: "admin.placeholder@example.org",
-        firstName: "Admin",
-        lastName: "User",
-      });
+      .set("Authorization", "Bearer placeholder-tok")
+      .send({});
 
     expect(res.status).toBe(200);
     expect(res.body.id).toBe("user_clerk_placeholder_replaced");
@@ -188,8 +248,21 @@ describe("Serverless initialization and /api/auth/sync", () => {
     );
   });
 
-  it("denies disabled accounts with structured 403", async () => {
-    const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
+  it("denies disabled accounts with structured 403 ACCOUNT_DISABLED", async () => {
+    const app = await createApp({
+      dbPath: ":memory:",
+      enableVite: false,
+      serveStatic: false,
+      authVerifier: createTokenAuthVerifier({
+        "disabled-tok": {
+          clerkUserId: "user_disabled_1",
+          email: "disabled@example.org",
+          emailVerified: true,
+          firstName: "Disabled",
+          lastName: "Staff",
+        },
+      }),
+    });
     const db = app.locals.db as Database.Database;
     openDatabases.push(db);
 
@@ -199,10 +272,8 @@ describe("Serverless initialization and /api/auth/sync", () => {
 
     const res = await request(app)
       .post("/api/auth/sync")
-      .send({
-        id: "user_disabled_1",
-        email: "disabled@example.org",
-      });
+      .set("Authorization", "Bearer disabled-tok")
+      .send({});
 
     expect(res.status).toBe(403);
     expect(res.body.code).toBe("ACCOUNT_DISABLED");

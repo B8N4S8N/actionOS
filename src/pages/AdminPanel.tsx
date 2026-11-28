@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import InventorySystem from "../components/InventorySystem";
+import { apiFetch } from "../lib/api";
 import { 
   BarChart3, FileText, Users, MapPin, Download, Sparkles, 
   Package, Settings, Plus, Trash2, ClipboardList, ShieldCheck,
@@ -62,39 +63,39 @@ export default function AdminPanel() {
   const [assignRoomsList, setAssignRoomsList] = useState([]);
 
   useEffect(() => {
-    fetch("/api/admin/users")
+    apiFetch("/api/admin/users")
       .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then(data => {
         setUsers(Array.isArray(data) ? data : []);
         setLoadedState(prev => ({ ...prev, users: true }));
       })
       .catch(() => {});
-    fetch("/api/admin/locations")
+    apiFetch("/api/admin/locations")
       .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then(data => {
         setLocations(Array.isArray(data) ? data : []);
         setLoadedState(prev => ({ ...prev, locations: true }));
       })
       .catch(() => {});
-    fetch("/api/inventory")
+    apiFetch("/api/inventory")
       .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then(data => {
         setInventory(Array.isArray(data) ? data : []);
         setLoadedState(prev => ({ ...prev, inventory: true }));
       })
       .catch(() => {});
-    fetch("/api/maintenance")
+    apiFetch("/api/maintenance")
       .then(r => (r.ok ? r.json() : []))
       .then(data => setMaintenance(Array.isArray(data) ? data : []))
       .catch(() => {});
-    fetch("/api/clients")
+    apiFetch("/api/clients")
       .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then(data => {
         setClients(Array.isArray(data) ? data : []);
         setLoadedState(prev => ({ ...prev, clients: true }));
       })
       .catch(() => {});
-    fetch("/api/outreach")
+    apiFetch("/api/outreach")
       .then(r => (r.ok ? r.json() : []))
       .then(data => setOutreachInteractions(Array.isArray(data) ? data : []))
       .catch(() => {});
@@ -102,27 +103,27 @@ export default function AdminPanel() {
 
   useEffect(() => {
     if (showClientDetails) {
-      fetch(`/api/clients/${showClientDetails.id}/notes`).then(r => r.json()).then(setClientNotes);
+      apiFetch(`/api/clients/${showClientDetails.id}/notes`).then(r => r.json()).then(setClientNotes);
     }
   }, [showClientDetails]);
 
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/admin/users", {
+    const res = await apiFetch("/api/admin/users", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(newUser)
     });
     if (res.ok) {
       setShowAddUser(false);
-      fetch("/api/admin/users").then(r => r.json()).then(setUsers);
+      apiFetch("/api/admin/users").then(r => r.json()).then(setUsers);
     }
   };
 
   const handleEditUserSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!showEditUser) return;
-    const res = await fetch(`/api/admin/users/${showEditUser.id}`, {
+    const res = await apiFetch(`/api/admin/users/${showEditUser.id}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -133,26 +134,26 @@ export default function AdminPanel() {
     });
     if (res.ok) {
       setShowEditUser(null);
-      fetch("/api/admin/users").then(r => r.json()).then(setUsers);
+      apiFetch("/api/admin/users").then(r => r.json()).then(setUsers);
     }
   };
 
   const handleAddLocation = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/admin/locations", {
+    const res = await apiFetch("/api/admin/locations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(newLocation)
     });
     if (res.ok) {
       setShowAddLocation(false);
-      fetch("/api/admin/locations").then(r => r.json()).then(setLocations);
+      apiFetch("/api/admin/locations").then(r => r.json()).then(setLocations);
     }
   };
 
   const handleAddClient = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/clients", {
+    const res = await apiFetch("/api/clients", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(newClient)
@@ -164,35 +165,35 @@ export default function AdminPanel() {
         dob: "", gender: "", identity: "", phone: "", email: "",
         medical_issues: "", addictions: "", medications: "", hmis_id: "", image_url: "", roi_status: "None"
       });
-      fetch("/api/clients").then(r => r.json()).then(setClients);
+      apiFetch("/api/clients").then(r => r.json()).then(setClients);
     }
   };
 
   const handleAddNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!showClientDetails || !newNote) return;
-    const res = await fetch(`/api/clients/${showClientDetails.id}/notes`, {
+    const res = await apiFetch(`/api/clients/${showClientDetails.id}/notes`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ note: newNote, author_id: "system" }) // In a real app, use the logged-in user's ID
+      body: JSON.stringify({ note: newNote })
     });
     if (res.ok) {
       setNewNote("");
-      fetch(`/api/clients/${showClientDetails.id}/notes`).then(r => r.json()).then(setClientNotes);
-      fetch("/api/clients").then(r => r.json()).then(setClients); // Refresh summary
+      apiFetch(`/api/clients/${showClientDetails.id}/notes`).then(r => r.json()).then(setClientNotes);
+      apiFetch("/api/clients").then(r => r.json()).then(setClients); // Refresh summary
     }
   };
 
   const handleAssignRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!showClientDetails || !assignRoomData.room_id) return;
-    const res = await fetch(`/api/clients/${showClientDetails.id}/assign`, {
+    const res = await apiFetch(`/api/clients/${showClientDetails.id}/assign`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(assignRoomData)
     });
     if (res.ok) {
-      fetch("/api/clients").then(r => r.json()).then(setClients);
+      apiFetch("/api/clients").then(r => r.json()).then(setClients);
       setShowClientDetails(null);
     }
   };
@@ -200,7 +201,7 @@ export default function AdminPanel() {
   const handleLocationChangeForAssign = async (locId: string) => {
     setAssignRoomData({ ...assignRoomData, location_id: locId });
     if (locId) {
-      const res = await fetch(`/api/locations/${locId}/rooms`);
+      const res = await apiFetch(`/api/locations/${locId}/rooms`);
       const data = await res.json();
       setAssignRoomsList(data.filter((r: any) => r.status === 'Available'));
     } else {
@@ -210,7 +211,7 @@ export default function AdminPanel() {
 
   const handleViewRooms = async (loc: any) => {
     setShowLocationRooms(loc);
-    const res = await fetch(`/api/locations/${loc.id}/rooms`);
+    const res = await apiFetch(`/api/locations/${loc.id}/rooms`);
     const data = await res.json();
     setLocationRooms(data);
   };
@@ -218,14 +219,14 @@ export default function AdminPanel() {
   const handleAddRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!showLocationRooms) return;
-    const res = await fetch(`/api/locations/${showLocationRooms.id}/rooms`, {
+    const res = await apiFetch(`/api/locations/${showLocationRooms.id}/rooms`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(newRoom)
     });
     if (res.ok) {
       setNewRoom({ room_number: "", capacity: 1 });
-      const refreshRes = await fetch(`/api/locations/${showLocationRooms.id}/rooms`);
+      const refreshRes = await apiFetch(`/api/locations/${showLocationRooms.id}/rooms`);
       const data = await refreshRes.json();
       setLocationRooms(data);
     }
@@ -236,7 +237,7 @@ export default function AdminPanel() {
     if (!outreachNote) return;
     setIsProcessingOutreach(true);
     try {
-      const res = await fetch("/api/outreach/ai-log", {
+      const res = await apiFetch("/api/outreach/ai-log", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ note: outreachNote, location_desc: outreachLocation })
@@ -244,8 +245,8 @@ export default function AdminPanel() {
       if (res.ok) {
         setOutreachNote("");
         setOutreachLocation("");
-        fetch("/api/outreach").then(r => r.json()).then(setOutreachInteractions);
-        fetch("/api/clients").then(r => r.json()).then(setClients);
+        apiFetch("/api/outreach").then(r => r.json()).then(setOutreachInteractions);
+        apiFetch("/api/clients").then(r => r.json()).then(setClients);
       }
     } finally {
       setIsProcessingOutreach(false);

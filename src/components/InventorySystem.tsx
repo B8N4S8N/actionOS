@@ -2,10 +2,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Camera, QrCode, Plus, Minus, Search, AlertTriangle, Check, X, Loader2, Package, History, Sparkles } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Html5Qrcode } from 'html5-qrcode';
-import { useUser } from '@clerk/clerk-react';
+import { apiFetch } from '../lib/api';
 
 export default function InventorySystem() {
-  const { user } = useUser();
   const [items, setItems] = useState<any[]>([]);
   const [transactions, setTransactions] = useState<any[]>([]);
   const [clients, setClients] = useState<any[]>([]);
@@ -42,16 +41,16 @@ export default function InventorySystem() {
 
   const fetchData = async () => {
     const [invRes, txRes] = await Promise.all([
-      fetch('/api/inventory'),
-      fetch('/api/inventory/transactions')
+      apiFetch('/api/inventory'),
+      apiFetch('/api/inventory/transactions')
     ]);
-    setItems(await invRes.json());
-    setTransactions(await txRes.json());
+    setItems(invRes.ok ? await invRes.json() : []);
+    setTransactions(txRes.ok ? await txRes.json() : []);
   };
 
   const fetchClients = async () => {
-    const res = await fetch('/api/clients');
-    setClients(await res.json());
+    const res = await apiFetch('/api/clients');
+    setClients(res.ok ? await res.json() : []);
   };
 
   const startCamera = async () => {
@@ -87,7 +86,7 @@ export default function InventorySystem() {
       const base64Image = canvas.toDataURL('image/jpeg', 0.8);
       
       try {
-        const res = await fetch('/api/inventory/vision', {
+        const res = await apiFetch('/api/inventory/vision', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ image_base64: base64Image, location_id: 'loc1' })
@@ -146,7 +145,6 @@ export default function InventorySystem() {
     }
 
     const payload = {
-      staff_id: user?.id || 'unknown',
       client_id: checkoutType === 'Resident' ? selectedClient : null,
       use_case: checkoutType === 'Facility' ? useCase : null,
       type: 'OUT',
@@ -154,7 +152,7 @@ export default function InventorySystem() {
     };
 
     try {
-      const res = await fetch('/api/inventory/transaction', {
+      const res = await apiFetch('/api/inventory/transaction', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -175,9 +173,9 @@ export default function InventorySystem() {
   const analyzeReorder = async () => {
     setIsAnalyzingReorder(true);
     try {
-      const res = await fetch('/api/inventory/reorder-intelligence', { method: 'POST' });
+      const res = await apiFetch('/api/inventory/reorder-intelligence', { method: 'POST' });
       const data = await res.json();
-      setReorderAlerts(data);
+      setReorderAlerts(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error(err);
     }
@@ -186,7 +184,7 @@ export default function InventorySystem() {
 
   const handleAddInventory = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/inventory", {
+    const res = await apiFetch("/api/inventory", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(newInventory)

@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { Users, Calendar, ShieldAlert, MapPin, Loader2 } from "lucide-react";
 import PageHeader from "../components/PageHeader";
-import { useAuthSafe } from "../contexts/AuthContext";
+import { apiFetch } from "../lib/api";
 
 interface UserData {
   id: string;
@@ -14,7 +14,6 @@ interface UserData {
 }
 
 export default function HRDashboard() {
-  const { siteId } = useAuthSafe();
   const [staff, setStaff] = useState<UserData[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [stats, setStats] = useState({
@@ -27,14 +26,15 @@ export default function HRDashboard() {
     const fetchUsers = async () => {
       try {
         setIsLoading(true);
-        const response = await fetch("/api/admin/users");
+        const response = await apiFetch("/api/admin/users");
         if (response.ok) {
           const data = await response.json();
-          setStaff(data.users || []);
+          const usersList: UserData[] = Array.isArray(data) ? data : data.users || [];
+          setStaff(usersList);
           setStats({
-            activeStaff: data.users?.filter((u: UserData) => u.status === "Active").length || 0,
-            pendingUsers: data.users?.filter((u: UserData) => u.status === "Pending").length || 0,
-            totalUsers: data.users?.length || 0
+            activeStaff: usersList.filter((u) => u.status === "Active").length,
+            pendingUsers: usersList.filter((u) => u.status === "Pending").length,
+            totalUsers: usersList.length
           });
         }
       } catch (error) {

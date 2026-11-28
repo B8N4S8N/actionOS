@@ -14,6 +14,8 @@ export interface InitSqliteOptions {
   seedDefaults?: boolean;
 }
 
+export const DEFAULT_ORG_ID = "00000000-0000-4000-8000-000000000001";
+
 const DEFAULT_ROLES = [
   { id: "admin", name: "Super Admin", description: "Full organization administrator", is_meta: 1 },
   { id: "director", name: "Director", description: "Program and operations director", is_meta: 1 },
@@ -21,6 +23,7 @@ const DEFAULT_ROLES = [
   { id: "facilities", name: "Facilities Manager", description: "Sites, rooms, maintenance, and inventory", is_meta: 0 },
   { id: "hr", name: "HR Manager", description: "Staff roster and HR records", is_meta: 0 },
   { id: "outreach", name: "Outreach Worker", description: "Field outreach and intake logging", is_meta: 0 },
+  { id: "resident", name: "Resident", description: "Resident self-service portal access only", is_meta: 0 },
 ] as const;
 
 function ensureColumn(db: Database.Database, table: string, columnDef: string): void {
@@ -89,8 +92,17 @@ export function initDatabase(
   db.pragma("foreign_keys = ON");
 
   db.exec(`
+  CREATE TABLE IF NOT EXISTS Organizations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT UNIQUE NOT NULL,
+    status TEXT DEFAULT 'active',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
   CREATE TABLE IF NOT EXISTS Locations (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     name TEXT NOT NULL,
     address TEXT,
     type TEXT
@@ -105,6 +117,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Users (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     email TEXT UNIQUE NOT NULL,
     firstName TEXT,
     lastName TEXT,
@@ -115,6 +128,7 @@ export function initDatabase(
     user_id TEXT,
     role_id TEXT,
     location_id TEXT,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     PRIMARY KEY (user_id, role_id, location_id),
     FOREIGN KEY (user_id) REFERENCES Users(id) ON DELETE CASCADE,
     FOREIGN KEY (role_id) REFERENCES Roles(id) ON DELETE RESTRICT,
@@ -123,6 +137,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Inventory (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     location_id TEXT,
     category TEXT,
     item_name TEXT NOT NULL,
@@ -139,6 +154,8 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Inventory_Transactions (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
+    location_id TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     staff_id TEXT NOT NULL,
     client_id TEXT,
@@ -150,6 +167,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Maintenance_Requests (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     location_id TEXT,
     requester_id TEXT,
     description TEXT NOT NULL,
@@ -162,6 +180,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS HMIS_Records (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     client_name_hash TEXT,
     data_json TEXT,
     created_by TEXT,
@@ -187,6 +206,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Clients (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     firstName TEXT NOT NULL,
     lastName TEXT NOT NULL,
     image_url TEXT,
@@ -209,6 +229,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Outreach_Interactions (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     client_id TEXT,
     user_id TEXT,
     location_desc TEXT,
@@ -220,6 +241,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Rooms (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     location_id TEXT,
     room_number TEXT NOT NULL,
     capacity INTEGER DEFAULT 1,
@@ -229,6 +251,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Client_Roster (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     client_id TEXT,
     location_id TEXT,
     room_id TEXT,
@@ -241,6 +264,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Case_Notes (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     client_id TEXT,
     author_id TEXT,
     note TEXT NOT NULL,
@@ -250,6 +274,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Logs (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     user_id TEXT NOT NULL,
     site_id TEXT,
     raw_content TEXT,
@@ -261,6 +286,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Tasks_WorkOrders (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     created_by TEXT,
     assigned_to TEXT,
@@ -280,6 +306,7 @@ export function initDatabase(
 
   CREATE TABLE IF NOT EXISTS Incidents_SOS (
     id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}',
     triggered_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     resolved_at DATETIME,
     triggered_by TEXT NOT NULL,
@@ -292,6 +319,27 @@ export function initDatabase(
   `);
 
   // Idempotent column upgrades for pre-existing local SQLite databases
+  const tenantTables = [
+    "Locations",
+    "Users",
+    "User_Access",
+    "Inventory",
+    "Inventory_Transactions",
+    "Maintenance_Requests",
+    "HMIS_Records",
+    "Clients",
+    "Outreach_Interactions",
+    "Rooms",
+    "Client_Roster",
+    "Case_Notes",
+    "Logs",
+    "Tasks_WorkOrders",
+    "Incidents_SOS",
+  ];
+  for (const table of tenantTables) {
+    ensureColumn(db, table, `organization_id TEXT NOT NULL DEFAULT '${DEFAULT_ORG_ID}'`);
+  }
+  ensureColumn(db, "Inventory_Transactions", "location_id TEXT");
   ensureColumn(db, "Inventory", "brought_by TEXT");
   ensureColumn(db, "Inventory", "low_stock_limit INTEGER DEFAULT 10");
   ensureColumn(db, "Inventory", "qr_data TEXT");
@@ -343,6 +391,10 @@ export function initDatabase(
   `);
 
   if (seedDefaults) {
+    db.prepare(
+      "INSERT OR IGNORE INTO Organizations (id, name, slug, status) VALUES (?, ?, ?, ?)"
+    ).run(DEFAULT_ORG_ID, "Default Organization", "default", "active");
+
     const insertRole = db.prepare(
       "INSERT OR IGNORE INTO Roles (id, name, description, is_meta) VALUES (?, ?, ?, ?)"
     );
@@ -355,12 +407,9 @@ export function initDatabase(
       .get() as { count: number };
 
     if (locationCount.count === 0) {
-      db.prepare("INSERT INTO Locations (id, name, address, type) VALUES (?, ?, ?, ?)").run(
-        "loc1",
-        "Primary Facility",
-        null,
-        "Facility"
-      );
+      db.prepare(
+        "INSERT INTO Locations (id, organization_id, name, address, type) VALUES (?, ?, ?, ?, ?)"
+      ).run("loc1", DEFAULT_ORG_ID, "Primary Facility", null, "Facility");
     }
   }
 

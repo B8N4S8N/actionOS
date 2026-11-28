@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { motion } from "motion/react";
 import { FileText, Users, Search, Sparkles, Loader2, MapPin, Calendar } from "lucide-react";
+import { apiFetch } from "../lib/api";
 
 export default function CaseManagerDashboard() {
   const [clients, setClients] = useState<any[]>([]);
@@ -9,14 +10,17 @@ export default function CaseManagerDashboard() {
   const [isGenerating, setIsGenerating] = useState(false);
 
   useEffect(() => {
-    fetch("/api/clients").then(r => r.json()).then(setClients);
+    apiFetch("/api/clients")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((data) => setClients(Array.isArray(data) ? data : []))
+      .catch(() => {});
   }, []);
 
   const handleGetRecommendations = async (notes: string) => {
     setIsGenerating(true);
     setAiRecommendations("");
     try {
-      const res = await fetch("/api/ai/resources", {
+      const res = await apiFetch("/api/ai/resources", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ caseNotes: notes })

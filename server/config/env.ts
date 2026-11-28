@@ -67,6 +67,9 @@ export interface ServerConfig {
   databaseUrl: string | null;
   sqliteDbPath: string;
   geminiApiKey: string | null;
+  clerkSecretKey: string | null;
+  clerkPublishableKey: string | null;
+  isClerkConfigured: boolean;
   bootstrapAdminEmails: string[];
   projectRoot: string;
 }
@@ -75,6 +78,11 @@ export function getServerConfig(): ServerConfig {
   const nodeEnv = process.env.NODE_ENV || "development";
   const databaseUrl = process.env.DATABASE_URL?.trim() || null;
   const geminiApiKey = process.env.GEMINI_API_KEY?.trim() || null;
+  const clerkSecretKey = process.env.CLERK_SECRET_KEY?.trim() || null;
+  const clerkPublishableKey =
+    process.env.CLERK_PUBLISHABLE_KEY?.trim() ||
+    process.env.VITE_CLERK_PUBLISHABLE_KEY?.trim() ||
+    null;
   const rawBootstrapEmails = process.env.BOOTSTRAP_ADMIN_EMAILS?.trim() || "";
   const bootstrapAdminEmails = rawBootstrapEmails
     ? rawBootstrapEmails
@@ -92,6 +100,9 @@ export function getServerConfig(): ServerConfig {
     databaseUrl,
     sqliteDbPath: resolveDatabasePath(),
     geminiApiKey,
+    clerkSecretKey,
+    clerkPublishableKey,
+    isClerkConfigured: Boolean(clerkSecretKey && clerkPublishableKey),
     bootstrapAdminEmails,
     projectRoot: resolveProjectRoot(),
   };
