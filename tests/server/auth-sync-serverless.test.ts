@@ -1,0 +1,199 @@
+import fs from "fs";
+import http from "http";
+import os from "os";
+import path from "path";
+import type Database from "better-sqlite3";
+import request from "supertest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import handler, {
+  createApp,
+  initDatabase,
+  resetServerlessApp,
+  resolveDatabasePath,
+} from "../../server";
+
+describe("Serverless initialization and /api/auth/sync", () => {
+  const originalVercel = process.env.VERCEL;
+  const originalVercelEnv = process.env.VERCEL_ENV;
+  const originalDbPath = process.env.ACTIONOS_DB_PATH;
+  const openDatabases: Database.Database[] = [];
+  const tempDirs: string[] = [];
+
+  beforeEach(() => {
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    delete process.env.ACTIONOS_DB_PATH;
+    resetServerlessApp();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetServerlessApp();
+    while (openDatabases.length > 0) {
+      openDatabases.pop()?.close();
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    if (originalVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = originalVercel;
+
+    if (originalVercelEnv === undefined) delete process.env.VERCEL_ENV;
+    else process.env.VERCEL_ENV = originalVercelEnv;
+
+    if (originalDbPath === undefined) delete process.env.ACTIONOS_DB_PATH;
+    else process.env.ACTIONOS_DB_PATH = originalDbPath;
+  });
+
+  it("defaults SQLite path to os.tmpdir() when running on Vercel", () => {
+    process.env.VERCEL = "1";
+    expect(resolveDatabasePath()).toBe(path.join(os.tmpdir(), "actionos.db"));
+  });
+
+  it("falls back to os.tmpdir() when the working directory is read-only", () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "actionos-ro-fallback-"));
+    tempDirs.push(tempDir);
+    vi.spyOn(os, "tmpdir").mockReturnValue(tempDir);
+
+    const realAccessSync = fs.accessSync.bind(fs);
+    vi.spyOn(fs, "accessSync").mockImplementation((target, mode) => {
+      if (path.resolve(String(target)) === path.resolve(process.cwd())) {
+        throw Object.assign(new Error("EROFS: read-only file system"), {
+          code: "EROFS",
+        });
+      }
+      return realAccessSync(target, mode);
+    });
+
+    const expectedDbPath = path.join(tempDir, "actionos.db");
+    const resolved = resolveDatabasePath();
+    expect(resolved).toBe(expectedDbPath);
+
+    const db = initDatabase();
+    openDatabases.push(db);
+    expect(fs.existsSync(expectedDbPath)).toBe(true);
+    const row = db.prepare("SELECT COUNT(*) as count FROM Locations").get() as {
+      count: number;
+    };
+    expect(row.count).toBeGreaterThan(0);
+  });
+
+  it("serves /api/health and /api/auth/sync through the default serverless handler", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "actionos-serverless-"));
+    tempDirs.push(tempDir);
+    process.env.VERCEL = "1";
+    process.env.ACTIONOS_DB_PATH = path.join(tempDir, "actionos.db");
+
+    const server = http.createServer((req, res) => {
+      void handler(req, res);
+    });
+
+    const healthRes = await request(server).get("/api/health");
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.body).toEqual({ status: "ok" });
+
+    const syncRes = await request(server)
+      .post("/api/auth/sync")
+      .send({
+        id: "user_clerk_ryan",
+        email: "rykwonfeezy@gmail.com",
+        firstName: "Ryan",
+        lastName: "Fortin",
+      });
+
+    expect(syncRes.status).toBe(200);
+    expect(syncRes.body.email).toBe("rykwonfeezy@gmail.com");
+    expect(syncRes.body.access).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role_id: "admin" }),
+      ])
+    );
+
+    // Re-syncing with different email casing should succeed idempotently without a 500
+    const resyncRes = await request(server)
+      .post("/api/auth/sync")
+      .send({
+        id: "user_clerk_ryan",
+        email: "Rykwonfeezy@Gmail.com",
+        firstName: "Ryan",
+        lastName: "Fortin",
+      });
+
+    expect(resyncRes.status).toBe(200);
+    expect(resyncRes.body.access).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role_id: "admin" }),
+      ])
+    );
+  });
+
+  it("returns structured 403 for unknown emails instead of crashing with 500", async () => {
+    const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
+    openDatabases.push(app.locals.db as Database.Database);
+
+    const res = await request(app)
+      .post("/api/auth/sync")
+      .send({
+        id: "user_unknown_1",
+        email: "new.visitor@example.org",
+        firstName: "New",
+        lastName: "Visitor",
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("ACCESS_NOT_PROVISIONED");
+    expect(res.body.error).toMatch(/not authorized|administrator/i);
+  });
+
+  it("returns 400 when required user fields are missing", async () => {
+    const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
+    openDatabases.push(app.locals.db as Database.Database);
+
+    const res = await request(app).post("/api/auth/sync").send({});
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("MISSING_USER_DATA");
+  });
+
+  it("replaces seeded placeholder user ID cleanly on first sync", async () => {
+    const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
+    openDatabases.push(app.locals.db as Database.Database);
+
+    const res = await request(app)
+      .post("/api/auth/sync")
+      .send({
+        id: "user_clerk_placeholder_replaced",
+        email: "ryan.fortin@mwvcaa.org",
+        firstName: "Ryan",
+        lastName: "Fortin",
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.id).toBe("user_clerk_placeholder_replaced");
+    expect(res.body.access).toEqual(
+      expect.arrayContaining([expect.objectContaining({ role_id: "admin" })])
+    );
+  });
+
+  it("denies disabled accounts with structured 403", async () => {
+    const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
+    const db = app.locals.db as Database.Database;
+    openDatabases.push(db);
+
+    db.prepare(
+      "INSERT INTO Users (id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?)"
+    ).run("user_disabled_1", "disabled@example.org", "Disabled", "Staff", "Disabled");
+
+    const res = await request(app)
+      .post("/api/auth/sync")
+      .send({
+        id: "user_disabled_1",
+        email: "disabled@example.org",
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("ACCOUNT_DISABLED");
+  });
+});

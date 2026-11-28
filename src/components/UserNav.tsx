@@ -1,11 +1,8 @@
 import { UserButton } from "@clerk/clerk-react";
-import { Link, useLocation } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { LayoutDashboard } from "lucide-react";
 
 export default function UserNav() {
-  const location = useLocation();
-  const isLanding = location.pathname === "/";
-
   return (
     <div className="fixed top-4 right-4 z-50 flex items-center gap-3">
       <Link 
