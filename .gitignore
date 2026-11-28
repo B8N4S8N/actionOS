@@ -1,8 +1,12 @@
 node_modules/
 build/
 dist/
+dist-server/
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+actionos.db
+actionos.db-shm
+actionos.db-wal
