@@ -4,10 +4,12 @@ import { getServerConfig } from "../config/env.js";
 import { DEFAULT_ORG_ID } from "../db/sqlite.js";
 import {
   deriveCapabilitiesForRoles,
+  ensureBootstrapAdminProvisioned,
   getAuthContext,
   getVerifiedIdentity,
   ORG_WIDE_ROLES,
   type AuthGuards,
+  type DbUserRow,
   type UserAccessRecord,
 } from "../middleware/auth.js";
 import type { RateLimiters } from "../middleware/rate-limit.js";
@@ -15,15 +17,6 @@ import { extractRequestAuditContext } from "../middleware/request-context.js";
 import { validate } from "../middleware/validate.js";
 import type { AuditService } from "../services/audit.js";
 import { authSyncBodySchema } from "../validation/schemas.js";
-
-interface DbUserRow {
-  id: string;
-  organization_id: string | null;
-  email: string;
-  firstName: string | null;
-  lastName: string | null;
-  status: string;
-}
 
 export interface OrganizationSummary {
   id: string;
@@ -189,33 +182,23 @@ export function createAuthRouter(
 
         if (!user) {
           if (isBootstrapAdmin) {
-            const defaultLoc = db
-              .prepare("SELECT id, organization_id FROM Locations WHERE organization_id = ? LIMIT 1")
-              .get(DEFAULT_ORG_ID) as { id: string; organization_id: string } | undefined;
-            const targetOrgId = defaultLoc?.organization_id ?? DEFAULT_ORG_ID;
-            const targetLocId = defaultLoc?.id ?? "loc1";
-
-            db.transaction(() => {
-              db.prepare(
-                "INSERT OR IGNORE INTO Organizations (id, name, slug, status) VALUES (?, ?, ?, ?)"
-              ).run(targetOrgId, "Default Organization", "default", "active");
-              db.prepare(
-                "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
-              ).run(clerkId, targetOrgId, normalizedEmail, firstName, lastName, "Active");
-              db.prepare(
-                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-              ).run(clerkId, "admin", targetLocId, targetOrgId);
-            })();
-
-            user = {
-              id: clerkId,
-              organization_id: targetOrgId,
-              email: normalizedEmail,
-              firstName,
-              lastName,
-              status: "Active",
-            };
-            bootstrapped = true;
+            const bootstrapResult = ensureBootstrapAdminProvisioned(db, identity);
+            if (!bootstrapResult) {
+              return res.status(403).json({
+                error:
+                  "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
+                code: "ACCESS_NOT_PROVISIONED",
+                needsOnboarding: true,
+              });
+            }
+            user = bootstrapResult.user;
+            if (user.status === "Disabled") {
+              return res.status(403).json({
+                error: "This account has been disabled. Please contact your administrator.",
+                code: "ACCOUNT_DISABLED",
+              });
+            }
+            bootstrapped = bootstrapResult.bootstrapped;
           } else {
             return res.status(403).json({
               error:
@@ -294,19 +277,9 @@ export function createAuthRouter(
           }
 
           if (isBootstrapAdmin) {
-            const hasAdmin = db
-              .prepare(
-                "SELECT COUNT(*) as count FROM User_Access WHERE user_id = ? AND role_id IN ('admin', 'org_admin', 'super_admin')"
-              )
-              .get(user.id) as { count: number };
-            if (hasAdmin.count === 0) {
-              const orgId = user.organization_id ?? DEFAULT_ORG_ID;
-              const defaultLoc = db
-                .prepare("SELECT id FROM Locations WHERE organization_id = ? LIMIT 1")
-                .get(orgId) as { id: string } | undefined;
-              db.prepare(
-                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-              ).run(user.id, "admin", defaultLoc?.id ?? "loc1", orgId);
+            const repaired = ensureBootstrapAdminProvisioned(db, identity);
+            if (repaired) {
+              user = repaired.user;
             }
           }
         }

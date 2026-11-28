@@ -14,7 +14,12 @@ import {
   type TenantCapableDb,
   type TenantTransactionLike,
 } from "../db/postgres.js";
-import { DEFAULT_ORG_ID } from "../db/sqlite.js";
+import {
+  CORE_WORKSPACE_MODULE_KEYS,
+  DEFAULT_ORG_ID,
+  ensureSystemRoles,
+} from "../db/sqlite.js";
+import type { AuditService } from "../services/audit.js";
 
 export type Capability =
   | "org:manage"
@@ -139,6 +144,10 @@ export type AuthVerifier = (
   req: Request
 ) => Promise<VerifiedClerkIdentity | null> | VerifiedClerkIdentity | null;
 
+export type ClerkProfileResolver = (
+  clerkUserId: string
+) => Promise<VerifiedClerkIdentity | null>;
+
 export interface UserAccessRecord {
   role_id: string;
   role_name: string;
@@ -166,6 +175,12 @@ export interface AuthenticatedContext {
 export interface AuthMiddlewareDeps {
   db: Database.Database;
   authVerifier?: AuthVerifier;
+  /**
+   * Optional profile resolver override used when `requireTenant` encounters a
+   * cold-instance miss without a verified email on `res.locals.verifiedIdentity`.
+   * Defaults to Clerk's `users.getUser()` when Clerk is configured.
+   */
+  profileResolver?: ClerkProfileResolver;
 }
 
 export function deriveCapabilitiesForRoles(roles: string[]): Capability[] {
@@ -379,13 +394,232 @@ export function createRequireAuth(
   };
 }
 
-interface DbUserRow {
+export interface DbUserRow {
   id: string;
   organization_id: string | null;
   email: string;
   firstName: string | null;
   lastName: string | null;
   status: string;
+}
+
+export interface BootstrapAdminProvisionResult {
+  user: DbUserRow;
+  bootstrapped: boolean;
+  accessAdded: boolean;
+}
+
+function isLinkedToDifferentClerkUser(existingUserId: string, clerkUserId: string): boolean {
+  return (
+    existingUserId !== clerkUserId &&
+    existingUserId.startsWith("user_") &&
+    !existingUserId.includes("placeholder")
+  );
+}
+
+function loadUserAccess(db: Database.Database, user: DbUserRow): UserAccessRecord[] {
+  return db
+    .prepare(
+      `
+      SELECT
+        ua.role_id,
+        r.name as role_name,
+        ua.location_id,
+        l.name as location_name,
+        COALESCE(l.organization_id, ua.organization_id, ?) as organization_id
+      FROM User_Access ua
+      JOIN Roles r ON ua.role_id = r.id
+      JOIN Locations l ON ua.location_id = l.id
+      WHERE ua.user_id = ?
+    `
+    )
+    .all(user.organization_id ?? DEFAULT_ORG_ID, user.id) as UserAccessRecord[];
+}
+
+function hasUnlinkedPlaceholderUsers(db: Database.Database): boolean {
+  const row = db
+    .prepare(
+      "SELECT 1 as found FROM Users WHERE id NOT LIKE 'user_%' OR id LIKE '%placeholder%' LIMIT 1"
+    )
+    .get() as { found: number } | undefined;
+  return Boolean(row?.found);
+}
+
+/**
+ * Idempotently provisions or repairs a verified `BOOTSTRAP_ADMIN_EMAILS` admin
+ * in the active SQLite instance (`DEC-12`, `SEC-02`).
+ *
+ * Shared between `POST /api/auth/sync` and `createRequireTenant` so that cold
+ * Vercel serverless instances with an ephemeral `/tmp/actionos.db` hydrate the
+ * bootstrap admin atomically and race-safely without weakening fail-closed
+ * authorization for non-bootstrap or unverified accounts.
+ */
+export function ensureBootstrapAdminProvisioned(
+  db: Database.Database,
+  identity: VerifiedClerkIdentity
+): BootstrapAdminProvisionResult | null {
+  const normalizedClerkId = identity.clerkUserId.trim();
+  const normalizedEmail = identity.email?.trim().toLowerCase() ?? "";
+  const bootstrapAdmins = getServerConfig().bootstrapAdminEmails;
+
+  if (
+    !normalizedClerkId ||
+    !normalizedEmail ||
+    !identity.emailVerified ||
+    !bootstrapAdmins.includes(normalizedEmail)
+  ) {
+    return null;
+  }
+
+  return db.transaction((): BootstrapAdminProvisionResult | null => {
+    ensureSystemRoles(db);
+
+    let existing = db
+      .prepare(
+        "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
+      )
+      .get(normalizedClerkId) as DbUserRow | undefined;
+
+    if (!existing) {
+      const emailMatch = db
+        .prepare(
+          "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE LOWER(email) = ?"
+        )
+        .get(normalizedEmail) as DbUserRow | undefined;
+
+      if (emailMatch) {
+        if (isLinkedToDifferentClerkUser(emailMatch.id, normalizedClerkId)) {
+          return null;
+        }
+        existing = emailMatch;
+      }
+    }
+
+    if (existing && existing.status === "Disabled") {
+      return { user: existing, bootstrapped: false, accessAdded: false };
+    }
+
+    if (!existing) {
+      db.prepare(
+        "INSERT OR IGNORE INTO Organizations (id, name, slug, status, plan_tier, subscription_status) VALUES (?, ?, ?, ?, ?, ?)"
+      ).run(
+        DEFAULT_ORG_ID,
+        "Default Organization",
+        "default",
+        "active",
+        "free_full_access",
+        "active"
+      );
+
+      const insertEntitlement = db.prepare(
+        "INSERT OR IGNORE INTO Module_Entitlements (id, organization_id, module_key, enabled, config_json) VALUES (?, ?, ?, 1, '{}')"
+      );
+      for (const moduleKey of CORE_WORKSPACE_MODULE_KEYS) {
+        insertEntitlement.run(`ent-${DEFAULT_ORG_ID}-${moduleKey}`, DEFAULT_ORG_ID, moduleKey);
+      }
+
+      let defaultLoc = db
+        .prepare(
+          "SELECT id, organization_id FROM Locations WHERE organization_id = ? ORDER BY rowid ASC LIMIT 1"
+        )
+        .get(DEFAULT_ORG_ID) as { id: string; organization_id: string } | undefined;
+
+      if (!defaultLoc) {
+        db.prepare(
+          "INSERT OR IGNORE INTO Locations (id, organization_id, name, address, type) VALUES (?, ?, ?, ?, ?)"
+        ).run("loc1", DEFAULT_ORG_ID, "Primary Facility", null, "Facility");
+        defaultLoc = db
+          .prepare(
+            "SELECT id, organization_id FROM Locations WHERE organization_id = ? ORDER BY rowid ASC LIMIT 1"
+          )
+          .get(DEFAULT_ORG_ID) as { id: string; organization_id: string } | undefined;
+      }
+
+      const targetOrgId = defaultLoc?.organization_id ?? DEFAULT_ORG_ID;
+      const targetLocId = defaultLoc?.id ?? "loc1";
+
+      const insertUserResult = db
+        .prepare(
+          "INSERT OR IGNORE INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        .run(
+          normalizedClerkId,
+          targetOrgId,
+          normalizedEmail,
+          identity.firstName ?? null,
+          identity.lastName ?? null,
+          "Active"
+        );
+
+      const insertAccessResult = db
+        .prepare(
+          "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
+        )
+        .run(normalizedClerkId, "admin", targetLocId, targetOrgId);
+
+      const createdUser =
+        (db
+          .prepare(
+            "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
+          )
+          .get(normalizedClerkId) as DbUserRow | undefined) ?? {
+          id: normalizedClerkId,
+          organization_id: targetOrgId,
+          email: normalizedEmail,
+          firstName: identity.firstName ?? null,
+          lastName: identity.lastName ?? null,
+          status: "Active",
+        };
+
+      return {
+        user: createdUser,
+        bootstrapped: insertUserResult.changes > 0,
+        accessAdded: insertAccessResult.changes > 0,
+      };
+    }
+
+    const orgId = existing.organization_id ?? DEFAULT_ORG_ID;
+    const hasValidAdmin = db
+      .prepare(
+        `
+        SELECT COUNT(*) as count
+        FROM User_Access ua
+        JOIN Roles r ON ua.role_id = r.id
+        JOIN Locations l ON ua.location_id = l.id
+        WHERE ua.user_id = ?
+          AND ua.role_id IN ('admin', 'org_admin', 'super_admin')
+      `
+      )
+      .get(existing.id) as { count: number };
+
+    let accessAdded = false;
+    if (hasValidAdmin.count === 0) {
+      let defaultLoc = db
+        .prepare("SELECT id FROM Locations WHERE organization_id = ? ORDER BY rowid ASC LIMIT 1")
+        .get(orgId) as { id: string } | undefined;
+
+      if (!defaultLoc) {
+        const fallbackLocId = orgId === DEFAULT_ORG_ID ? "loc1" : `loc-${orgId.slice(0, 8)}`;
+        db.prepare(
+          "INSERT OR IGNORE INTO Locations (id, organization_id, name, address, type) VALUES (?, ?, ?, ?, ?)"
+        ).run(fallbackLocId, orgId, "Primary Facility", null, "Facility");
+        defaultLoc = db
+          .prepare("SELECT id FROM Locations WHERE organization_id = ? ORDER BY rowid ASC LIMIT 1")
+          .get(orgId) as { id: string } | undefined;
+      }
+
+      if (defaultLoc) {
+        const insertRes = db
+          .prepare(
+            "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
+          )
+          .run(existing.id, "admin", defaultLoc.id, orgId);
+        accessAdded = insertRes.changes > 0;
+      }
+    }
+
+    return { user: existing, bootstrapped: false, accessAdded };
+  })();
 }
 
 function extractRequestedOrgId(req: Request): string | null {
@@ -407,143 +641,273 @@ function extractRequestedOrgId(req: Request): string | null {
   return null;
 }
 
+export interface RequireTenantOptions {
+  profileResolver?: ClerkProfileResolver;
+}
+
 /**
  * Resolves the authenticated user's server-side tenant membership, roles,
  * capabilities, and facility scope (`SEC-03`). Rejects unprovisioned, disabled,
  * or cross-tenant organization requests.
+ *
+ * On cold serverless instances where `Users` has not yet been hydrated in the
+ * local SQLite file, lazily verifies the caller's Clerk profile (deduplicated
+ * across concurrent requests) so verified `BOOTSTRAP_ADMIN_EMAILS` admins and
+ * pre-provisioned placeholder accounts resolve consistently across instances
+ * without sacrificing fail-closed security.
  */
-export function createRequireTenant(db: Database.Database): RequestHandler {
-  return (req: Request, res: Response, next: NextFunction) => {
-    const identity = res.locals.verifiedIdentity as VerifiedClerkIdentity | undefined;
-    if (!identity || !identity.clerkUserId) {
-      return res.status(401).json({
-        error: "Authentication required.",
-        code: "UNAUTHENTICATED",
+export function createRequireTenant(
+  db: Database.Database,
+  options: RequireTenantOptions = {}
+): RequestHandler {
+  const inFlightProfileLookups = new Map<string, Promise<VerifiedClerkIdentity | null>>();
+
+  const resolveProfileDeduplicated = async (
+    clerkUserId: string,
+    resolver: ClerkProfileResolver
+  ): Promise<VerifiedClerkIdentity | null> => {
+    const existingPromise = inFlightProfileLookups.get(clerkUserId);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const lookupPromise = Promise.resolve()
+      .then(() => resolver(clerkUserId))
+      .finally(() => {
+        inFlightProfileLookups.delete(clerkUserId);
       });
-    }
 
-    const normalizedClerkId = identity.clerkUserId.trim();
-    if (!normalizedClerkId) {
-      return res.status(401).json({
-        error: "Authentication required.",
-        code: "UNAUTHENTICATED",
-      });
-    }
+    inFlightProfileLookups.set(clerkUserId, lookupPromise);
+    return lookupPromise;
+  };
 
-    let user = db
-      .prepare("SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?")
-      .get(normalizedClerkId) as DbUserRow | undefined;
-
-    if (!user && identity.email && identity.emailVerified) {
-      user = db
-        .prepare(
-          "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE LOWER(email) = ?"
-        )
-        .get(identity.email.trim().toLowerCase()) as DbUserRow | undefined;
-    }
-
-    if (!user) {
-      return res.status(403).json({
-        error:
-          "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
-        code: "ACCESS_NOT_PROVISIONED",
-        needsOnboarding: true,
-      });
-    }
-
-    if (user.status === "Disabled") {
-      return res.status(403).json({
-        error: "This account has been disabled. Please contact your administrator.",
-        code: "ACCOUNT_DISABLED",
-      });
-    }
-
-    const allAccess = db
-      .prepare(
-        `
-        SELECT
-          ua.role_id,
-          r.name as role_name,
-          ua.location_id,
-          l.name as location_name,
-          COALESCE(l.organization_id, ua.organization_id, ?) as organization_id
-        FROM User_Access ua
-        JOIN Roles r ON ua.role_id = r.id
-        JOIN Locations l ON ua.location_id = l.id
-        WHERE ua.user_id = ?
-      `
-      )
-      .all(user.organization_id ?? DEFAULT_ORG_ID, user.id) as UserAccessRecord[];
-
-    if (allAccess.length === 0) {
-      return res.status(403).json({
-        error:
-          "Your account has no active workspace role assignments. Please contact an administrator.",
-        code: "ACCESS_NOT_PROVISIONED",
-        needsOnboarding: true,
-      });
-    }
-
-    const memberOrgIds = new Set<string>();
-    if (user.organization_id) {
-      memberOrgIds.add(user.organization_id);
-    }
-    for (const row of allAccess) {
-      if (row.organization_id) {
-        memberOrgIds.add(row.organization_id);
-      }
-    }
-
-    const requestedOrgId = extractRequestedOrgId(req);
-    let activeOrgId: string;
-
-    if (requestedOrgId) {
-      if (!memberOrgIds.has(requestedOrgId)) {
-        return res.status(403).json({
-          error: "Access denied for the requested organization.",
-          code: "FORBIDDEN_TENANT",
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const identity = res.locals.verifiedIdentity as VerifiedClerkIdentity | undefined;
+      if (!identity || !identity.clerkUserId) {
+        return res.status(401).json({
+          error: "Authentication required.",
+          code: "UNAUTHENTICATED",
         });
       }
-      activeOrgId = requestedOrgId;
-    } else {
-      activeOrgId =
-        allAccess[0]?.organization_id ?? user.organization_id ?? DEFAULT_ORG_ID;
+
+      const normalizedClerkId = identity.clerkUserId.trim();
+      if (!normalizedClerkId) {
+        return res.status(401).json({
+          error: "Authentication required.",
+          code: "UNAUTHENTICATED",
+        });
+      }
+
+      let resolvedIdentity: VerifiedClerkIdentity = identity;
+
+      let user = db
+        .prepare(
+          "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
+        )
+        .get(normalizedClerkId) as DbUserRow | undefined;
+
+      if (user?.status === "Disabled") {
+        return res.status(403).json({
+          error: "This account has been disabled. Please contact your administrator.",
+          code: "ACCOUNT_DISABLED",
+        });
+      }
+
+      let allAccess: UserAccessRecord[] = user ? loadUserAccess(db, user) : [];
+
+      if (!user || allAccess.length === 0) {
+        const config = getServerConfig();
+        const bootstrapAdmins = config.bootstrapAdminEmails;
+        const activeProfileResolver: ClerkProfileResolver | null =
+          options.profileResolver ?? (config.isClerkConfigured ? resolveClerkProfile : null);
+
+        const shouldLazilyFetchProfile =
+          !resolvedIdentity.email &&
+          activeProfileResolver !== null &&
+          (bootstrapAdmins.length > 0 || (!user && hasUnlinkedPlaceholderUsers(db)));
+
+        if (shouldLazilyFetchProfile && activeProfileResolver) {
+          try {
+            const profile = await resolveProfileDeduplicated(
+              normalizedClerkId,
+              activeProfileResolver
+            );
+            if (profile) {
+              resolvedIdentity = {
+                ...profile,
+                clerkUserId: profile.clerkUserId || normalizedClerkId,
+                email: profile.email ? profile.email.trim().toLowerCase() : null,
+                sessionId: identity.sessionId ?? null,
+              };
+              res.locals.verifiedIdentity = resolvedIdentity;
+            }
+          } catch (err) {
+            console.error("[Auth] Failed to verify Clerk profile on cold tenant lookup:", err);
+            return res.status(502).json({
+              error: "Failed to verify account profile with identity provider.",
+              code: "AUTH_PROVIDER_ERROR",
+            });
+          }
+        }
+
+        if (!user && resolvedIdentity.email && resolvedIdentity.emailVerified) {
+          const emailMatch = db
+            .prepare(
+              "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE LOWER(email) = ?"
+            )
+            .get(resolvedIdentity.email.trim().toLowerCase()) as DbUserRow | undefined;
+
+          if (emailMatch && !isLinkedToDifferentClerkUser(emailMatch.id, normalizedClerkId)) {
+            user = emailMatch;
+            if (user.status === "Disabled") {
+              return res.status(403).json({
+                error: "This account has been disabled. Please contact your administrator.",
+                code: "ACCOUNT_DISABLED",
+              });
+            }
+            allAccess = loadUserAccess(db, user);
+          }
+        }
+
+        const normalizedEmail = resolvedIdentity.email?.trim().toLowerCase() ?? "";
+        const isBootstrapAdmin =
+          resolvedIdentity.emailVerified &&
+          normalizedEmail.length > 0 &&
+          bootstrapAdmins.includes(normalizedEmail);
+
+        if ((!user || allAccess.length === 0) && isBootstrapAdmin) {
+          const bootstrapResult = ensureBootstrapAdminProvisioned(db, resolvedIdentity);
+          if (bootstrapResult) {
+            user = bootstrapResult.user;
+            if (user.status === "Disabled") {
+              return res.status(403).json({
+                error: "This account has been disabled. Please contact your administrator.",
+                code: "ACCOUNT_DISABLED",
+              });
+            }
+            allAccess = loadUserAccess(db, user);
+
+            if (bootstrapResult.bootstrapped || bootstrapResult.accessAdded) {
+              const auditService = req.app?.locals?.auditService as AuditService | undefined;
+              if (auditService) {
+                try {
+                  await auditService.record({
+                    actorId: user.id,
+                    organizationId: user.organization_id ?? DEFAULT_ORG_ID,
+                    facilityId: allAccess[0]?.location_id ?? null,
+                    resourceType: "auth",
+                    resourceId: user.id,
+                    action: "BOOTSTRAP_ADMIN_PROVISIONED",
+                    ipAddress: req.ip ?? null,
+                    userAgent:
+                      typeof req.headers["user-agent"] === "string"
+                        ? req.headers["user-agent"]
+                        : null,
+                    metadata: {
+                      source: "require_tenant_cold_start",
+                      bootstrapped: bootstrapResult.bootstrapped,
+                      accessAdded: bootstrapResult.accessAdded,
+                      emailVerified: resolvedIdentity.emailVerified,
+                    },
+                  });
+                } catch (auditErr) {
+                  console.error("[Auth] Failed to record bootstrap audit event:", auditErr);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!user) {
+        return res.status(403).json({
+          error:
+            "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
+          code: "ACCESS_NOT_PROVISIONED",
+          needsOnboarding: true,
+        });
+      }
+
+      if (user.status === "Disabled") {
+        return res.status(403).json({
+          error: "This account has been disabled. Please contact your administrator.",
+          code: "ACCOUNT_DISABLED",
+        });
+      }
+
+      if (allAccess.length === 0) {
+        return res.status(403).json({
+          error:
+            "Your account has no active workspace role assignments. Please contact an administrator.",
+          code: "ACCESS_NOT_PROVISIONED",
+          needsOnboarding: true,
+        });
+      }
+
+      const memberOrgIds = new Set<string>();
+      if (user.organization_id) {
+        memberOrgIds.add(user.organization_id);
+      }
+      for (const row of allAccess) {
+        if (row.organization_id) {
+          memberOrgIds.add(row.organization_id);
+        }
+      }
+
+      const requestedOrgId = extractRequestedOrgId(req);
+      let activeOrgId: string;
+
+      if (requestedOrgId) {
+        if (!memberOrgIds.has(requestedOrgId)) {
+          return res.status(403).json({
+            error: "Access denied for the requested organization.",
+            code: "FORBIDDEN_TENANT",
+          });
+        }
+        activeOrgId = requestedOrgId;
+      } else {
+        activeOrgId =
+          allAccess[0]?.organization_id ?? user.organization_id ?? DEFAULT_ORG_ID;
+      }
+
+      const orgAccess = allAccess.filter((row) => row.organization_id === activeOrgId);
+      const roles = Array.from(new Set(orgAccess.map((a) => a.role_id)));
+      const isOrgWide = roles.some((roleId) => ORG_WIDE_ROLES.has(roleId));
+
+      let facilityIds: string[];
+      if (isOrgWide) {
+        const orgLocations = db
+          .prepare("SELECT id FROM Locations WHERE organization_id = ?")
+          .all(activeOrgId) as Array<{ id: string }>;
+        facilityIds = orgLocations.map((l) => l.id);
+      } else {
+        facilityIds = Array.from(new Set(orgAccess.map((a) => a.location_id)));
+      }
+
+      const capabilities = deriveCapabilitiesForRoles(roles);
+
+      const authContext: AuthenticatedContext = {
+        actorId: user.id,
+        userId: user.id,
+        clerkUserId: resolvedIdentity.clerkUserId,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        organizationId: activeOrgId,
+        facilityId: orgAccess[0]?.location_id ?? facilityIds[0] ?? null,
+        facilityIds,
+        roles,
+        capabilities,
+        isOrgWide,
+        access: orgAccess,
+      };
+
+      res.locals.authContext = authContext;
+      return next();
+    } catch (err) {
+      return next(err);
     }
-
-    const orgAccess = allAccess.filter((row) => row.organization_id === activeOrgId);
-    const roles = Array.from(new Set(orgAccess.map((a) => a.role_id)));
-    const isOrgWide = roles.some((roleId) => ORG_WIDE_ROLES.has(roleId));
-
-    let facilityIds: string[];
-    if (isOrgWide) {
-      const orgLocations = db
-        .prepare("SELECT id FROM Locations WHERE organization_id = ?")
-        .all(activeOrgId) as Array<{ id: string }>;
-      facilityIds = orgLocations.map((l) => l.id);
-    } else {
-      facilityIds = Array.from(new Set(orgAccess.map((a) => a.location_id)));
-    }
-
-    const capabilities = deriveCapabilitiesForRoles(roles);
-
-    const authContext: AuthenticatedContext = {
-      actorId: user.id,
-      userId: user.id,
-      clerkUserId: identity.clerkUserId,
-      email: user.email,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      organizationId: activeOrgId,
-      facilityId: orgAccess[0]?.location_id ?? facilityIds[0] ?? null,
-      facilityIds,
-      roles,
-      capabilities,
-      isOrgWide,
-      access: orgAccess,
-    };
-
-    res.locals.authContext = authContext;
-    return next();
   };
 }
 
@@ -746,7 +1110,7 @@ export function createAuthGuards(deps: AuthMiddlewareDeps): AuthGuards {
   return {
     requireAuth: createRequireAuth(deps.authVerifier, { fetchProfile: false }),
     requireAuthWithProfile: createRequireAuth(deps.authVerifier, { fetchProfile: true }),
-    requireTenant: createRequireTenant(deps.db),
+    requireTenant: createRequireTenant(deps.db, { profileResolver: deps.profileResolver }),
     requireCapability,
     requireFacilityAccess: (options) => createRequireFacilityAccess(deps.db, options),
   };
