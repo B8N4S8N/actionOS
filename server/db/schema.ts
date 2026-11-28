@@ -23,7 +23,8 @@ export const organizations = pgTable(
     name: text("name").notNull(),
     slug: text("slug").notNull(),
     status: text("status").notNull().default("active"),
-    planTier: text("plan_tier").notNull().default("core_ops"),
+    planTier: text("plan_tier").notNull().default("free_full_access"),
+    subscriptionStatus: text("subscription_status").notNull().default("active"),
     settingsJson: jsonb("settings_json").$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -204,6 +205,31 @@ export const moduleEntitlements = pgTable(
   (table) => [
     index("module_entitlements_org_idx").on(table.organizationId),
     uniqueIndex("module_entitlements_org_module_uq").on(table.organizationId, table.moduleKey),
+  ]
+);
+
+export const organizationInvitations = pgTable(
+  "organization_invitations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    role: text("role").notNull(),
+    facilityIds: jsonb("facility_ids").$type<string[]>().notNull().default([]),
+    tokenHash: text("token_hash").notNull(),
+    invitedBy: uuid("invited_by").references(() => users.id, { onDelete: "set null" }),
+    status: text("status").notNull().default("pending"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("org_invitations_token_hash_uq").on(table.tokenHash),
+    index("org_invitations_org_idx").on(table.organizationId),
+    index("org_invitations_org_email_idx").on(table.organizationId, table.email),
+    index("org_invitations_status_idx").on(table.status),
   ]
 );
 
@@ -716,6 +742,7 @@ export const TENANT_SCOPED_TABLES = [
   "membership_roles",
   "facility_assignments",
   "module_entitlements",
+  "organization_invitations",
   "dashboard_templates",
   "dashboard_widget_grants",
   "user_dashboard_layouts",
@@ -750,6 +777,7 @@ export const schema = {
   membershipRoles,
   facilityAssignments,
   moduleEntitlements,
+  organizationInvitations,
   dashboardTemplates,
   dashboardWidgetGrants,
   userDashboardLayouts,

@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { AlertTriangle, Home, Loader2, LogOut, RefreshCw } from "lucide-react";
 import { useAuthSafe, type SyncedUserPayload } from "../contexts/AuthContext";
 import { apiFetch } from "../lib/api";
+import { getPendingInviteToken } from "../pages/AcceptInvite";
 
 interface RoutingErrorState {
   badge: string;
@@ -99,6 +100,12 @@ export default function RoleRouter() {
 
     if (!user) return;
 
+    const pendingInviteToken = getPendingInviteToken();
+    if (pendingInviteToken) {
+      navigate(`/invite/${encodeURIComponent(pendingInviteToken)}`, { replace: true });
+      return;
+    }
+
     const attemptKey = `${user.id}:${retryCount}`;
     if (lastAttemptKey.current === attemptKey) return;
 
@@ -173,6 +180,19 @@ export default function RoleRouter() {
           }
         } else {
           const errText = await res.text();
+          let needsOnboardingFlag = false;
+          try {
+            const parsed = JSON.parse(errText) as { needsOnboarding?: unknown };
+            needsOnboardingFlag = parsed.needsOnboarding === true;
+          } catch {
+            // Non-JSON response
+          }
+
+          if (needsOnboardingFlag) {
+            navigate("/onboarding", { replace: true });
+            return;
+          }
+
           console.error("Sync failed:", res.status, errText);
           setError(parseSyncError(res.status, errText));
         }

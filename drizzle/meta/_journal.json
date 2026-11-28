@@ -15,6 +15,13 @@
       "when": 1795887389183,
       "tag": "0001_rls_and_audit_immutability",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795900000000,
+      "tag": "0002_org_invitations_and_plan_tier",
+      "breakpoints": true
     }
   ]
 }
