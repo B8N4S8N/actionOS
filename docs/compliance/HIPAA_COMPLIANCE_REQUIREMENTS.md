@@ -1,3 +1,7 @@
+> **NON-LEGAL REFERENCE — REQUIRES VERIFICATION BEFORE COMPLIANCE CLAIMS**
+>
+> This document is an internal planning reference and **not legal advice or a compliance determination**. Whether Action-OS, a customer organization, or a vendor is a HIPAA Covered Entity or Business Associate depends on actual services, data flows, and executed contracts (including BAAs). Regulatory proposals (such as 2025 HIPAA Security Rule updates), password policies (superseded in favor of NIST SP 800-63B per `DEC-13` in [`/MASTER_PLAN.md`](../../MASTER_PLAN.md)), and per-category retention rules must be verified by qualified legal/compliance counsel before handling real PHI or making any compliance claim. Action-OS is **not** currently HIPAA certified and targets a non-PHI operational pilot first (`DEC-06`).
+
 # HIPAA Compliance Requirements for Homelessness Services Management System
 
 ## Executive Summary

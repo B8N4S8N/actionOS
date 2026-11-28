@@ -1,5 +1,5 @@
-import { BrowserRouter, Routes, Route } from "react-router-dom";
-import { SignedIn, SignedOut, SignIn, SignUp } from "@clerk/clerk-react";
+import { BrowserRouter, Routes, Route, useLocation } from "react-router-dom";
+import { SignedIn, SignIn } from "@clerk/clerk-react";
 import LandingPage from "./pages/LandingPage";
 import Dashboard from "./pages/Dashboard";
 import ClientPortal from "./pages/ClientPortal";
@@ -11,6 +11,27 @@ import RoleRouter from "./components/RoleRouter";
 import ActionButton from "./components/ActionButton";
 import SOSSwipe from "./components/SOSSwipe";
 import UserNav from "./components/UserNav";
+
+const STAFF_ROUTE_PREFIXES = ["/dashboard", "/admin", "/case-manager", "/hr", "/outreach"];
+
+function StaffControls() {
+  const location = useLocation();
+  const isStaffRoute = STAFF_ROUTE_PREFIXES.some(
+    (prefix) => location.pathname === prefix || location.pathname.startsWith(`${prefix}/`)
+  );
+
+  if (!isStaffRoute) {
+    return null;
+  }
+
+  return (
+    <SignedIn>
+      <SOSSwipe />
+      <UserNav />
+      <ActionButton />
+    </SignedIn>
+  );
+}
 
 export default function App() {
   return (
@@ -43,11 +64,7 @@ export default function App() {
           } />
         </Routes>
 
-        <SignedIn>
-          <SOSSwipe />
-          <UserNav />
-          <ActionButton />
-        </SignedIn>
+        <StaffControls />
       </div>
     </BrowserRouter>
   );

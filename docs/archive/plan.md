@@ -1,3 +1,7 @@
+> **DEPRECATED — ARCHIVED HISTORICAL PLAN**
+>
+> This document is preserved intact for historical reference only. It has been superseded by [`/MASTER_PLAN.md`](../../MASTER_PLAN.md) (authoritative architecture, roadmap, and Approved Decision Log) and [`/PROGRESS.md`](../../PROGRESS.md) (living verified status tracker). Do not use completion percentages or stale endpoint claims in this archive as current system status.
+
 # ActionOS - Development Plan & Roadmap
 
 ## Executive Summary

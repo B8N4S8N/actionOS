@@ -1,3 +1,7 @@
+> **DEPRECATED — ARCHIVED HISTORICAL PLAN**
+>
+> This document is preserved intact for historical reference only. It has been superseded by [`/MASTER_PLAN.md`](../../MASTER_PLAN.md) (authoritative architecture, roadmap, and Approved Decision Log) and [`/PROGRESS.md`](../../PROGRESS.md) (living verified status tracker). Separate role-specific dashboard architectures, percentage completion estimates, and speculative timelines/budgets below are superseded by the unified `/dashboard` modular shell and gated release roadmap.
+
 # ActionOS - Enterprise Production Readiness Plan
 
 ## Executive Summary
