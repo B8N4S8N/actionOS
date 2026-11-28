@@ -1,4 +1,4 @@
-import { useState, useRef } from "react";
+import { useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { Mic, Camera, Type, Send, X, Loader2 } from "lucide-react";
 import { useAuthSafe } from "../contexts/AuthContext";
@@ -6,15 +6,13 @@ import { useAuthSafe } from "../contexts/AuthContext";
 export default function ActionButton() {
   const { userId, siteId } = useAuthSafe();
   const [isOpen, setIsOpen] = useState(false);
-  const [mode, setMode] = useState<"text" | "voice" | "photo" | null>(null);
+  const [mode, setMode] = useState<"text" | null>(null);
   const [input, setInput] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
   const [result, setResult] = useState<any>(null);
-  
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleSubmit = async () => {
-    if (!input.trim() && mode !== "photo") return;
+    if (!input.trim()) return;
     
     setIsProcessing(true);
     try {
@@ -28,6 +26,9 @@ export default function ActionButton() {
           imageBase64: null
         })
       });
+      if (!res.ok) {
+        throw new Error(`Request failed (${res.status})`);
+      }
       const data = await res.json();
       setResult(data.aiResult);
       setInput("");
@@ -62,20 +63,46 @@ export default function ActionButton() {
               </div>
 
               {mode === null ? (
-                <div className="grid grid-cols-3 gap-3">
-                  <button onClick={() => setMode("text")} className="flex flex-col items-center gap-2 p-3 rounded-xl bg-zinc-50 hover:bg-zinc-100 transition-colors">
-                    <Type className="w-6 h-6 text-zinc-600" />
-                    <span className="text-xs font-medium text-zinc-600">Text</span>
-                  </button>
-                  <button onClick={() => setMode("voice")} className="flex flex-col items-center gap-2 p-3 rounded-xl bg-zinc-50 hover:bg-zinc-100 transition-colors">
-                    <Mic className="w-6 h-6 text-blue-600" />
-                    <span className="text-xs font-medium text-zinc-600">Voice</span>
-                  </button>
-                  <button onClick={() => fileInputRef.current?.click()} className="flex flex-col items-center gap-2 p-3 rounded-xl bg-zinc-50 hover:bg-zinc-100 transition-colors">
-                    <Camera className="w-6 h-6 text-emerald-600" />
-                    <span className="text-xs font-medium text-zinc-600">Photo</span>
-                  </button>
-                  <input type="file" ref={fileInputRef} className="hidden" accept="image/*" onChange={() => setMode("photo")} />
+                <div className="space-y-3">
+                  <div className="grid grid-cols-3 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setMode("text")}
+                      className="flex flex-col items-center justify-center gap-2 p-3 rounded-xl bg-zinc-50 hover:bg-zinc-100 border border-zinc-200/80 transition-colors"
+                    >
+                      <Type className="w-6 h-6 text-zinc-700" />
+                      <span className="text-xs font-medium text-zinc-700">Text</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled
+                      aria-disabled="true"
+                      title="Voice dictation is not yet implemented"
+                      className="flex flex-col items-center justify-center gap-1.5 p-3 rounded-xl bg-zinc-50/70 border border-dashed border-zinc-200 opacity-65 cursor-not-allowed text-center"
+                    >
+                      <Mic className="w-5 h-5 text-zinc-400" />
+                      <span className="text-xs font-medium text-zinc-500">Voice</span>
+                      <span className="text-[10px] leading-tight font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-full">
+                        Coming soon (prototype)
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled
+                      aria-disabled="true"
+                      title="Photo upload is not yet implemented"
+                      className="flex flex-col items-center justify-center gap-1.5 p-3 rounded-xl bg-zinc-50/70 border border-dashed border-zinc-200 opacity-65 cursor-not-allowed text-center"
+                    >
+                      <Camera className="w-5 h-5 text-zinc-400" />
+                      <span className="text-xs font-medium text-zinc-500">Photo</span>
+                      <span className="text-[10px] leading-tight font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-full">
+                        Coming soon (prototype)
+                      </span>
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    Text logging is active. Voice dictation and photo upload are coming soon (prototype).
+                  </p>
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -88,26 +115,12 @@ export default function ActionButton() {
                       className="w-full h-32 p-3 rounded-xl border border-zinc-200 bg-zinc-50 resize-none focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 text-sm"
                     />
                   )}
-                  {mode === "voice" && (
-                    <div className="h-32 flex flex-col items-center justify-center gap-4 bg-zinc-50 rounded-xl border border-zinc-200">
-                      <div className="w-12 h-12 rounded-full bg-blue-100 flex items-center justify-center animate-pulse">
-                        <Mic className="w-6 h-6 text-blue-600" />
-                      </div>
-                      <span className="text-sm font-medium text-zinc-600">Listening...</span>
-                    </div>
-                  )}
-                  {mode === "photo" && (
-                    <div className="h-32 flex flex-col items-center justify-center gap-4 bg-zinc-50 rounded-xl border border-zinc-200">
-                      <Camera className="w-8 h-8 text-emerald-600" />
-                      <span className="text-sm font-medium text-zinc-600">Photo attached</span>
-                    </div>
-                  )}
 
                   <div className="flex justify-between items-center">
                     <button onClick={() => setMode(null)} className="text-sm font-medium text-zinc-500 hover:text-zinc-700">Back</button>
                     <button 
                       onClick={handleSubmit}
-                      disabled={isProcessing || (!input.trim() && mode !== "photo")}
+                      disabled={isProcessing || !input.trim()}
                       className="flex items-center gap-2 bg-emerald-500 text-white px-4 py-2 rounded-xl text-sm font-medium hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                     >
                       {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}

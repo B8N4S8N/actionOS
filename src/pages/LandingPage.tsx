@@ -501,15 +501,16 @@ function FeatureCard({
   stats?: { label: string; value: string };
   badge?: string;
 }) {
-  const colorClasses: Record<string, { bg: string; text: string; border: string; glow: string }> = {
-    blue: { bg: "bg-blue-50", text: "text-blue-600", border: "border-blue-200", glow: "shadow-blue-500/20" },
-    emerald: { bg: "bg-emerald-50", text: "text-emerald-600", border: "border-emerald-200", glow: "shadow-emerald-500/20" },
-    purple: { bg: "bg-purple-50", text: "text-purple-600", border: "border-purple-200", glow: "shadow-purple-500/20" },
-    amber: { bg: "bg-amber-50", text: "text-amber-600", border: "border-amber-200", glow: "shadow-amber-500/20" },
-    rose: { bg: "bg-rose-50", text: "text-rose-600", border: "border-rose-200", glow: "shadow-rose-500/20" },
-    cyan: { bg: "bg-cyan-50", text: "text-cyan-600", border: "border-cyan-200", glow: "shadow-cyan-500/20" },
-    orange: { bg: "bg-orange-50", text: "text-orange-600", border: "border-orange-200", glow: "shadow-orange-500/20" },
-    indigo: { bg: "bg-indigo-50", text: "text-indigo-600", border: "border-indigo-200", glow: "shadow-indigo-500/20" }
+  const colorClasses: Record<string, { bg: string; text: string; border: string; hoverBorder: string; glow: string }> = {
+    blue: { bg: "bg-blue-50", text: "text-blue-600", border: "border-blue-200", hoverBorder: "hover:border-blue-300", glow: "shadow-blue-500/20" },
+    emerald: { bg: "bg-emerald-50", text: "text-emerald-600", border: "border-emerald-200", hoverBorder: "hover:border-emerald-300", glow: "shadow-emerald-500/20" },
+    purple: { bg: "bg-purple-50", text: "text-purple-600", border: "border-purple-200", hoverBorder: "hover:border-purple-300", glow: "shadow-purple-500/20" },
+    amber: { bg: "bg-amber-50", text: "text-amber-600", border: "border-amber-200", hoverBorder: "hover:border-amber-300", glow: "shadow-amber-500/20" },
+    rose: { bg: "bg-rose-50", text: "text-rose-600", border: "border-rose-200", hoverBorder: "hover:border-rose-300", glow: "shadow-rose-500/20" },
+    red: { bg: "bg-red-50", text: "text-red-600", border: "border-red-200", hoverBorder: "hover:border-red-300", glow: "shadow-red-500/20" },
+    cyan: { bg: "bg-cyan-50", text: "text-cyan-600", border: "border-cyan-200", hoverBorder: "hover:border-cyan-300", glow: "shadow-cyan-500/20" },
+    orange: { bg: "bg-orange-50", text: "text-orange-600", border: "border-orange-200", hoverBorder: "hover:border-orange-300", glow: "shadow-orange-500/20" },
+    indigo: { bg: "bg-indigo-50", text: "text-indigo-600", border: "border-indigo-200", hoverBorder: "hover:border-indigo-300", glow: "shadow-indigo-500/20" }
   };
 
   const colors = colorClasses[color] || colorClasses.blue;
@@ -521,7 +522,7 @@ function FeatureCard({
       viewport={{ once: true }}
       transition={{ duration: 0.5, delay }}
       whileHover={{ y: -8, scale: 1.02 }}
-      className={`group relative p-6 bg-white border border-zinc-200 rounded-2xl hover:border-${color}-300 transition-all duration-300 hover:shadow-xl ${colors.glow} overflow-hidden`}
+      className={`group relative p-6 bg-white border border-zinc-200 rounded-2xl ${colors.hoverBorder} transition-all duration-300 hover:shadow-xl ${colors.glow} overflow-hidden`}
     >
       {/* Background glow effect */}
       <div className={`absolute inset-0 ${colors.bg} opacity-0 group-hover:opacity-100 transition-opacity duration-500`} />
@@ -694,18 +695,18 @@ function IntegrationLogo({ name, category }: { name: string; category: string })
   );
 }
 
-// Testimonial card
-function TestimonialCard({ 
-  quote, 
-  author, 
-  role, 
-  organization,
+// Early-access pilot highlight card
+function PilotHighlightCard({ 
+  eyebrow,
+  title, 
+  description, 
+  icon: Icon,
   delay = 0
 }: { 
-  quote: string; 
-  author: string; 
-  role: string;
-  organization: string;
+  eyebrow: string;
+  title: string; 
+  description: string; 
+  icon: any;
   delay?: number;
 }) {
   return (
@@ -716,18 +717,12 @@ function TestimonialCard({
       transition={{ duration: 0.5, delay }}
       className="bg-white p-8 rounded-3xl border border-zinc-200 shadow-sm hover:shadow-xl transition-all duration-300"
     >
-      <Quote size={32} className="text-blue-200 mb-4" />
-      <p className="text-lg text-zinc-700 leading-relaxed mb-6 italic">"{quote}"</p>
-      <div className="flex items-center gap-4">
-        <div className="w-12 h-12 bg-linear-to-br from-blue-500 to-purple-500 rounded-full flex items-center justify-center text-white font-bold">
-          {author.split(' ').map(n => n[0]).join('')}
-        </div>
-        <div>
-          <p className="font-bold text-zinc-900">{author}</p>
-          <p className="text-sm text-zinc-500">{role}</p>
-          <p className="text-xs text-zinc-400">{organization}</p>
-        </div>
+      <div className="w-12 h-12 bg-linear-to-br from-blue-500 to-purple-500 rounded-2xl flex items-center justify-center text-white mb-5 shadow-sm">
+        <Icon size={24} />
       </div>
+      <p className="text-xs font-bold uppercase tracking-wider text-blue-600 mb-2">{eyebrow}</p>
+      <h3 className="font-bold text-xl text-zinc-900 mb-3">{title}</h3>
+      <p className="text-sm text-zinc-600 leading-relaxed">{description}</p>
     </motion.div>
   );
 }
@@ -951,8 +946,8 @@ export default function LandingPage() {
               className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-blue-50 border border-blue-100 text-blue-600 text-sm font-bold uppercase tracking-wider mb-6"
             >
               <Sparkles size={16} className="animate-pulse" />
-              The Complete Nonprofit Operating System
-              <span className="px-2 py-0.5 bg-blue-600 text-white text-xs rounded-full">v2.0</span>
+              Nonprofit Operations Platform
+              <span className="px-2 py-0.5 bg-blue-600 text-white text-xs rounded-full">Early Access</span>
             </motion.div>
             
             <h1 className="text-5xl lg:text-7xl font-bold tracking-tighter leading-[0.9] mb-6">
@@ -964,7 +959,7 @@ export default function LandingPage() {
             </h1>
             
             <p className="text-xl text-zinc-500 mb-8 leading-relaxed max-w-xl">
-              ActionOS is the first purpose-built operating system for homeless services agencies, shelters, and community action organizations. Unite your staff, streamline compliance, and multiply your impact with AI-powered automation.
+              ActionOS is a purpose-built operations platform in active development for homeless services agencies, shelters, and community action organizations. Unite staff workflows, modular dashboards, and human-reviewed AI tools in one workspace.
             </p>
             
             <div className="flex flex-col sm:flex-row gap-4 mb-8">
@@ -975,7 +970,7 @@ export default function LandingPage() {
                     whileTap={{ scale: 0.98 }}
                     className="px-8 py-4 bg-zinc-900 text-white rounded-xl font-bold text-lg hover:bg-zinc-800 transition-all flex items-center justify-center gap-2 group shadow-lg hover:shadow-xl"
                   >
-                    Start Free Trial 
+                    Join Early Access
                     <ArrowRight className="group-hover:translate-x-1 transition-transform" />
                   </motion.button>
                 </SignInButton>
@@ -993,33 +988,34 @@ export default function LandingPage() {
                 </Link>
               </SignedIn>
               
-              <motion.button 
+              <motion.a 
+                href="#features"
                 whileHover={{ scale: 1.02 }}
                 whileTap={{ scale: 0.98 }}
                 className="px-8 py-4 bg-white text-zinc-900 border-2 border-zinc-200 rounded-xl font-bold text-lg hover:border-blue-300 hover:text-blue-600 transition-all flex items-center justify-center gap-2"
               >
                 <Play size={20} fill="currentColor" />
-                Watch Demo
-              </motion.button>
+                Explore Roadmap
+              </motion.a>
             </div>
 
-            {/* Trust badges */}
-            <div className="flex flex-wrap items-center gap-6 text-sm text-zinc-400">
+            {/* Positioning highlights */}
+            <div className="flex flex-wrap items-center gap-6 text-sm text-zinc-500">
               <div className="flex items-center gap-2">
                 <CheckCircle2 size={16} className="text-emerald-500" />
-                HIPAA Ready
+                Security-First Architecture
               </div>
               <div className="flex items-center gap-2">
                 <CheckCircle2 size={16} className="text-emerald-500" />
-                HUD HMIS Compliant
+                HIPAA &amp; HMIS Readiness Roadmap
               </div>
               <div className="flex items-center gap-2">
                 <CheckCircle2 size={16} className="text-emerald-500" />
-                SOC 2 Type II
+                Human-in-the-Loop AI
               </div>
               <div className="flex items-center gap-2">
                 <CheckCircle2 size={16} className="text-emerald-500" />
-                99.95% Uptime SLA
+                Early-Access Pilot
               </div>
             </div>
           </motion.div>
@@ -1039,7 +1035,7 @@ export default function LandingPage() {
                     <div className="w-3 h-3 rounded-full bg-amber-400" />
                     <div className="w-3 h-3 rounded-full bg-emerald-400" />
                   </div>
-                  <div className="text-xs font-bold text-zinc-400 uppercase tracking-widest">Live Dashboard</div>
+                  <div className="text-xs font-bold text-zinc-400 uppercase tracking-widest">Sample Workspace Preview</div>
                 </div>
                 
                 {/* Animated dashboard preview */}
@@ -1088,9 +1084,9 @@ export default function LandingPage() {
                       whileHover={{ scale: 1.05 }}
                       className="h-24 bg-white rounded-2xl border border-zinc-100 p-4 flex flex-col justify-between"
                     >
-                      <div className="text-xs text-zinc-400 font-bold uppercase">AI Actions</div>
+                      <div className="text-xs text-zinc-400 font-bold uppercase">AI Drafts</div>
                       <div className="text-2xl font-bold text-emerald-600">24</div>
-                      <div className="text-xs text-emerald-500">+156% this week</div>
+                      <div className="text-xs text-emerald-500">Sample preview</div>
                     </motion.div>
                   </div>
                   <motion.div 
@@ -1101,10 +1097,10 @@ export default function LandingPage() {
                   >
                     <div className="flex items-center gap-2 mb-2">
                       <Sparkles size={16} className="text-blue-600" />
-                      <span className="text-xs font-bold text-blue-600 uppercase">AI Shift Briefing</span>
+                      <span className="text-xs font-bold text-blue-600 uppercase">Sample Shift Briefing</span>
                     </div>
                     <p className="text-sm text-zinc-600 leading-relaxed">
-                      "Quiet night with 3 late arrivals. Heater in Dorm B flagged for maintenance. Client John D. requesting case worker meeting for ID replacement."
+                      "Illustrative preview: Quiet night with 3 late arrivals. Heater in Dorm B flagged for maintenance review. Morning inventory check queued."
                     </p>
                   </motion.div>
                 </div>
@@ -1113,7 +1109,7 @@ export default function LandingPage() {
           </motion.div>
         </div>
 
-        {/* Stats bar */}
+        {/* Architecture pillars bar */}
         <motion.div 
           initial={{ opacity: 0, y: 40 }}
           whileInView={{ opacity: 1, y: 0 }}
@@ -1122,16 +1118,16 @@ export default function LandingPage() {
           className="max-w-5xl mx-auto mt-20 grid grid-cols-2 md:grid-cols-4 gap-8 p-8 bg-white rounded-3xl border border-zinc-200 shadow-xl"
         >
           {[
-            { value: 500, suffix: "+", label: "Nonprofits Served" },
-            { value: 50, suffix: "K+", label: "Staff Users" },
-            { value: 2, suffix: "M+", label: "Client Records" },
-            { value: 99, suffix: "%", label: "Compliance Rate" },
-          ].map((stat, i) => (
+            { value: "1 Shell", label: "Unified Modular Staff Workspace" },
+            { value: "Multi-Site", label: "Tenant-Scoped Architecture" },
+            { value: "HITL AI", label: "Human Review Before Writes" },
+            { value: "Pilot First", label: "Non-PHI Operational Rollout" },
+          ].map((pillar, i) => (
             <div key={i} className="text-center">
-              <div className="text-4xl font-bold bg-linear-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent mb-1">
-                <AnimatedCounter value={stat.value} suffix={stat.suffix} />
+              <div className="text-3xl lg:text-4xl font-bold bg-linear-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent mb-1">
+                {pillar.value}
               </div>
-              <div className="text-sm text-zinc-500">{stat.label}</div>
+              <div className="text-sm text-zinc-500">{pillar.label}</div>
             </div>
           ))}
         </motion.div>
@@ -1144,32 +1140,32 @@ export default function LandingPage() {
         <div className="max-w-7xl mx-auto relative z-10">
           <SectionHeader
             eyebrow="The Challenge"
-            title="Nonprofit Operations Are Broken"
-            description="Staff spend 60% of their time on administrative work instead of helping clients. Fragmented systems, redundant data entry, and compliance nightmares drain your resources."
+            title="Nonprofit Operations Are Fragmented"
+            description="Front-line teams lose valuable hours every shift to disconnected spreadsheets, paper logs, and manual reporting instead of focusing on community care."
           />
           
           <div className="grid grid-cols-1 md:grid-cols-3 gap-8 mb-16">
             {[
               {
                 title: "Data Silos",
-                desc: "Client info in spreadsheets, bed tracking in paper logs, case notes in separate systems. Your data lives in 10 different places.",
+                desc: "Inventory in spreadsheets, bed tracking in paper logs, and maintenance notes in separate tools make daily coordination harder across sites.",
                 icon: Database,
-                stat: "4.2 hours",
-                statLabel: "wasted daily per staff"
+                stat: "Fragmented",
+                statLabel: "across spreadsheets & paper"
               },
               {
-                title: "Compliance Nightmares",
-                desc: "HUD reports, state audits, funder requirements. Every deadline means pulling all-nighters to compile data from everywhere.",
+                title: "Reporting Overhead",
+                desc: "Funder updates, operational summaries, and future compliance reports require pulling scattered records together manually.",
                 icon: FileCheck,
-                stat: "72 hours",
-                statLabel: "per report manually"
+                stat: "Manual",
+                statLabel: "reconciliation every cycle"
               },
               {
                 title: "Disconnected Staff",
-                desc: "Float staff don't know bed availability. Case managers can't see inventory. Facilities doesn't know about client needs.",
+                desc: "Float staff lack real-time bed visibility, inventory shortages catch teams off guard, and maintenance needs get buried between shifts.",
                 icon: Users,
-                stat: "3x",
-                statLabel: "more miscommunication"
+                stat: "Siloed",
+                statLabel: "shift-to-shift handoffs"
               }
             ].map((item, i) => (
               <motion.div
@@ -1186,7 +1182,7 @@ export default function LandingPage() {
                 <h3 className="text-xl font-bold mb-3">{item.title}</h3>
                 <p className="text-zinc-500 leading-relaxed mb-6">{item.desc}</p>
                 <div className="pt-4 border-t border-zinc-100">
-                  <span className="text-3xl font-bold text-rose-600">{item.stat}</span>
+                  <span className="text-2xl font-bold text-rose-600">{item.stat}</span>
                   <span className="text-sm text-zinc-400 ml-2">{item.statLabel}</span>
                 </div>
               </motion.div>
@@ -1200,12 +1196,12 @@ export default function LandingPage() {
             viewport={{ once: true }}
             className="bg-linear-to-br from-blue-600 to-purple-700 rounded-3xl p-12 text-white text-center"
           >
-            <h3 className="text-3xl font-bold mb-4">ActionOS Changes Everything</h3>
+            <h3 className="text-3xl font-bold mb-4">ActionOS Brings Operations Together</h3>
             <p className="text-xl text-blue-100 max-w-3xl mx-auto mb-8">
-              One platform that unifies your entire operation. From street outreach to board meetings, every role gets exactly what they need—connected, compliant, and AI-powered.
+              One modular platform being built to unify shelter and agency operations—starting with dependable inventory and facility workflows, then expanding systematically toward full casework and compliance readiness.
             </p>
             <div className="flex flex-wrap justify-center gap-4">
-              {["Zero Redundancy", "Real-Time Sync", "AI Automation", "HIPAA Compliant", "99.95% Uptime"].map((tag, i) => (
+              {["Unified Workspace", "Modular Templates", "Human-Reviewed AI", "Security-First Roadmap", "Early-Access Pilot"].map((tag, i) => (
                 <span key={i} className="px-4 py-2 bg-white/10 backdrop-blur rounded-full text-sm font-medium border border-white/20">
                   {tag}
                 </span>
@@ -1228,71 +1224,71 @@ export default function LandingPage() {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-20">
             <FeatureCard
               icon={Layout}
-              title="12+ Role-Based Dashboards"
-              description="Custom dashboards for every position—from Site Assistants to Executive Directors. Each role sees exactly what they need, nothing more."
+              title="Unified Modular Workspace"
+              description="One customizable, permission-aware staff dashboard built from role-based templates and interchangeable modules, plus a separate resident portal."
               color="blue"
               delay={0}
-              stats={{ value: "12", label: "specialized dashboards" }}
-              badge="Custom Roles"
+              stats={{ value: "1 Shell", label: "modular templates" }}
+              badge="Core Design"
             />
             <FeatureCard
               icon={Shield}
-              title="Enterprise-Grade Security"
-              description="HIPAA, SOC 2 Type II, and state privacy law compliant. End-to-end encryption, MFA, audit trails, and field-level access controls."
+              title="Security-First Architecture"
+              description="In active development toward multi-tenant isolation, RBAC, tamper-evident audit trails, and field-level encryption on our HIPAA and HMIS roadmap."
               color="emerald"
               delay={0.1}
-              stats={{ value: "256-bit", label: "AES encryption" }}
-              badge="Compliance"
+              stats={{ value: "Roadmap", label: "HIPAA & HMIS readiness" }}
+              badge="In Development"
             />
             <FeatureCard
               icon={Sparkles}
-              title="AI-Powered Automation"
-              description="Autonomous agents handle inventory alerts, grant discovery, shift optimization, and predictive maintenance—always with human oversight."
+              title="Human-in-the-Loop AI"
+              description="AI assists with drafting, extraction, and inventory vision—always separating proposal, human review, explicit approval, and audit logging."
               color="purple"
               delay={0.2}
-              stats={{ value: "40%", label: "time savings" }}
-              badge="Agentic AI"
+              stats={{ value: "HITL", label: "review before writes" }}
+              badge="Human Reviewed"
             />
             <FeatureCard
               icon={MapPin}
               title="Multi-Location Management"
-              description="Manage shelters, offices, and mobile units from one platform. Location-based permissions and real-time coordination across sites."
+              description="Designed to manage shelters, offices, and mobile units from one platform with organization- and facility-scoped permissions."
               color="amber"
               delay={0.3}
-              stats={{ value: "∞", label: "locations supported" }}
+              stats={{ value: "Multi-Site", label: "tenant-scoped design" }}
               badge="Scalable"
             />
             <FeatureCard
               icon={Building2}
-              title="Complete Client Lifecycle"
-              description="Intake, case management, bed assignment, exit tracking, and follow-up—all in one place with Coordinated Entry integration."
+              title="Client & Casework Workflows"
+              description="Intake, case notes, room assignments, and referral workflows planned behind caseload isolation, encryption, and consent controls."
               color="rose"
               delay={0.4}
-              badge="HMIS Ready"
+              badge="PHI Gate"
             />
             <FeatureCard
               icon={Warehouse}
               title="Intelligent Inventory"
-              description="AI vision counts supplies from photos. Predictive ordering finds best deals. Automatic donor outreach when stock runs low."
+              description="QR scanning, stock tracking, and AI-assisted pile counting with manual fallbacks—our first flagship operational pilot workflow."
               color="cyan"
               delay={0.5}
-              badge="AI Powered"
+              badge="Flagship Pilot"
             />
             <FeatureCard
               icon={Wrench}
-              title="Smart Maintenance"
-              description="Predict equipment failures before they happen. Automated work orders. Vendor management with performance tracking."
+              title="Facility Maintenance"
+              description="Track work orders, prioritize site issues, and coordinate facility operations across locations alongside daily shift logs."
               color="orange"
               delay={0.6}
-              badge="Preventive"
+              badge="Operations"
             />
             <FeatureCard
               icon={ShieldAlert}
-              title="Safety & SOS"
-              description="One-swipe emergency alerts with GPS. Automatic escalation. Crisis response coordination across all staff locations."
+              title="Incident Logging (Roadmap)"
+              description="Structured incident recording today in prototype form, with verified staff delivery, acknowledgment, and escalation planned in Phase 6."
               color="red"
               delay={0.7}
-              badge="24/7 Ready"
+              badge="Prototype"
             />
           </div>
 
@@ -1310,17 +1306,17 @@ export default function LandingPage() {
               <div>
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-purple-500/20 text-purple-300 text-sm font-bold uppercase tracking-wider mb-6">
                   <Zap size={14} />
-                  Revolutionary Interface
+                  Prototype &amp; Roadmap
                 </div>
-                <h3 className="text-4xl font-bold mb-6">The AI Action Button</h3>
+                <h3 className="text-4xl font-bold mb-6">The AI Action Assistant</h3>
                 <p className="text-xl text-zinc-300 leading-relaxed mb-8">
-                  One button. Infinite possibilities. Staff just describe what they see—by voice, photo, or text—and AI routes it to the right system automatically.
+                  Designed to turn front-line observations into structured drafts for human review. Text action logging is active in prototype; voice dictation and photo capture are on the upcoming roadmap.
                 </p>
                 <div className="space-y-4">
                   {[
-                    { icon: Mic, text: "Voice: \"Heater in Dorm B is making noise\" → Maintenance ticket created" },
-                    { icon: Camera, text: "Photo: Snap inventory pile → AI counts and updates stock" },
-                    { icon: MessageSquare, text: "Text: \"Client John needs case worker\" → Alert sent + note logged" }
+                    { icon: MessageSquare, text: "Text (Active prototype): Log shift notes and structured operational tasks" },
+                    { icon: Camera, text: "Photo (Roadmap): Capture inventory piles for human-reviewed stock updates" },
+                    { icon: Mic, text: "Voice (Roadmap): Dictate observations into reviewable drafts" }
                   ].map((item, i) => (
                     <motion.div 
                       key={i}
@@ -1347,11 +1343,11 @@ export default function LandingPage() {
                 >
                   <div className="flex items-center gap-4 mb-4">
                     <div className="w-12 h-12 rounded-full bg-linear-to-br from-purple-500 to-blue-500 flex items-center justify-center">
-                      <Mic size={24} />
+                      <Sparkles size={24} />
                     </div>
                     <div>
-                      <div className="font-bold">Listening...</div>
-                      <div className="text-sm text-zinc-400">AI Processing</div>
+                      <div className="font-bold">Drafting Action...</div>
+                      <div className="text-sm text-zinc-400">Concept Preview — Review Required</div>
                     </div>
                   </div>
                   <div className="space-y-2">
@@ -1381,13 +1377,13 @@ export default function LandingPage() {
         </div>
       </section>
 
-      {/* Role-Based Dashboards Section */}
+      {/* Role-Based Templates Section */}
       <section id="roles" className="py-24 bg-zinc-50 px-6">
         <div className="max-w-7xl mx-auto">
           <SectionHeader
-            eyebrow="Built for Every Role"
-            title="Custom Dashboards for Your Entire Team"
-            description="From the front desk to the boardroom, every staff member gets a purpose-built interface with exactly the tools and data they need. No clutter. No missing features."
+            eyebrow="Unified Modular Architecture"
+            title="Role-Based Templates in One Workspace"
+            description="Instead of siloed apps for every title, ActionOS is converging on one customizable, permission-aware staff dashboard populated by role templates and interchangeable modules, alongside a separate resident portal."
           />
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -1582,9 +1578,9 @@ export default function LandingPage() {
       <section id="compliance" className="py-24 px-6">
         <div className="max-w-7xl mx-auto">
           <SectionHeader
-            eyebrow="Enterprise Security"
-            title="Compliance Built-In, Not Bolted-On"
-            description="ActionOS is designed from the ground up for nonprofit compliance requirements. HIPAA, HUD HMIS, SOC 2, and state privacy laws—all handled automatically."
+            eyebrow="Security & Compliance Roadmap"
+            title="Security-First Architecture in Active Development"
+            description="ActionOS is being engineered with defense-in-depth safeguards for nonprofit operations. Our initial pilot focuses on non-PHI workflows while encryption, audit logging, and formal compliance readiness are completed."
           />
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-12 items-center mb-16">
@@ -1593,28 +1589,28 @@ export default function LandingPage() {
               whileInView={{ opacity: 1, x: 0 }}
               viewport={{ once: true }}
             >
-              <h3 className="text-3xl font-bold mb-6">Defense in Depth Security</h3>
+              <h3 className="text-3xl font-bold mb-6">Planned Defense-in-Depth Safeguards</h3>
               <div className="space-y-6">
                 {[
                   {
                     icon: Lock,
-                    title: "End-to-End Encryption",
-                    desc: "AES-256 for data at rest, TLS 1.3 for data in transit. Field-level encryption for PII/PHI with automatic key rotation."
+                    title: "Encryption in Transit & Planned Field-Level PHI Protection",
+                    desc: "TLS for transport and planned AES-256-GCM field-level encryption for sensitive client records before any production PHI is permitted."
                   },
                   {
                     icon: Fingerprint,
-                    title: "Multi-Factor Authentication",
-                    desc: "TOTP authenticator support with SMS backup. Required for all admin and director roles. Biometric options available."
+                    title: "Identity Verification & MFA via Clerk",
+                    desc: "Server-verified Clerk sessions with modern NIST SP 800-63B credential and MFA practices rather than legacy password rotation."
                   },
                   {
                     icon: Eye,
-                    title: "Comprehensive Audit Logging",
-                    desc: "Every data access logged with user, timestamp, IP, and action. 6-year retention with tamper-proof storage."
+                    title: "Tamper-Evident Audit Logging Roadmap",
+                    desc: "Append-only audit trails for operational actions and future PHI access, with per-category retention policies verified with counsel."
                   },
                   {
                     icon: Shield,
-                    title: "Role-Based Access Control",
-                    desc: "Granular permissions at resource, action, and scope level. Location-based data isolation with cross-location workflows."
+                    title: "Multi-Tenant Isolation & Deny-by-Default RBAC",
+                    desc: "Organization- and facility-scoped permissions enforced server-side alongside PostgreSQL row-level security (RLS)."
                   }
                 ].map((item, i) => (
                   <motion.div 
@@ -1645,35 +1641,37 @@ export default function LandingPage() {
             >
               <div className="flex items-center gap-3 mb-8">
                 <Shield size={32} className="text-emerald-400" />
-                <span className="text-xl font-bold">Compliance Certifications</span>
+                <span className="text-xl font-bold">Compliance &amp; Readiness Roadmap</span>
               </div>
               
               <div className="space-y-4">
                 {[
-                  { name: "HIPAA Compliant", status: "certified", desc: "Technical & administrative safeguards" },
-                  { name: "SOC 2 Type II", status: "certified", desc: "Security, availability & confidentiality" },
-                  { name: "HUD HMIS Standards", status: "certified", desc: "Data quality & CoC reporting" },
-                  { name: "CCPA / GDPR Ready", status: "ready", desc: "Consumer privacy rights" },
-                  { name: "State Privacy Laws", status: "ready", desc: "CDPA, CPA, VCDPA & more" }
-                ].map((cert, i) => (
+                  { name: "Non-PHI Operational Pilot", status: "active", desc: "Inventory, facilities, and shift ops before sensitive records" },
+                  { name: "HIPAA Readiness", status: "roadmap", desc: "Gated behind encryption, audit trails, legal review & BAAs" },
+                  { name: "HUD HMIS Standards", status: "roadmap", desc: "Data quality & reporting workflows planned post-hardening" },
+                  { name: "SOC 2 Readiness", status: "planned", desc: "Formal controls & external audit targeted post-pilot" },
+                  { name: "Privacy & Data Governance", status: "in-progress", desc: "Tenant isolation, consent flows & retention policies" }
+                ].map((item, i) => (
                   <motion.div 
                     key={i}
                     initial={{ opacity: 0, x: 20 }}
                     whileInView={{ opacity: 1, x: 0 }}
                     viewport={{ once: true }}
                     transition={{ delay: i * 0.1 }}
-                    className="flex items-center justify-between p-4 bg-white/5 rounded-xl"
+                    className="flex items-center justify-between gap-4 p-4 bg-white/5 rounded-xl"
                   >
                     <div>
-                      <div className="font-bold">{cert.name}</div>
-                      <div className="text-sm text-zinc-400">{cert.desc}</div>
+                      <div className="font-bold">{item.name}</div>
+                      <div className="text-sm text-zinc-400">{item.desc}</div>
                     </div>
-                    <span className={`px-3 py-1 rounded-full text-xs font-bold ${
-                      cert.status === "certified" 
-                        ? "bg-emerald-500/20 text-emerald-400" 
-                        : "bg-blue-500/20 text-blue-400"
+                    <span className={`px-3 py-1 rounded-full text-xs font-bold whitespace-nowrap ${
+                      item.status === "active" 
+                        ? "bg-emerald-500/20 text-emerald-300" 
+                        : item.status === "in-progress"
+                          ? "bg-blue-500/20 text-blue-300"
+                          : "bg-amber-500/20 text-amber-300"
                     }`}>
-                      {cert.status === "certified" ? "✓ Certified" : "Ready"}
+                      {item.status === "active" ? "Active Focus" : item.status === "in-progress" ? "In Progress" : "Roadmap"}
                     </span>
                   </motion.div>
                 ))}
@@ -1686,18 +1684,18 @@ export default function LandingPage() {
             {[
               {
                 icon: Database,
-                title: "Automated Data Retention",
-                desc: "7-year retention for client records per HUD requirements. Automatic archival to encrypted storage with search access."
+                title: "Per-Category Retention Policies",
+                desc: "Retention schedules planned per record category and applicable program, state, and federal requirements after legal review."
               },
               {
                 icon: FileCheck,
-                title: "HMIS Reporting Engine",
-                desc: "Auto-generate APR, CAPER, and Point-in-Time reports. Data quality scoring with error detection and correction workflows."
+                title: "HMIS Reporting (Roadmap)",
+                desc: "Structured export pipelines and data-quality validation checks planned after core multi-tenant and audit gates pass."
               },
               {
                 icon: UserCog,
-                title: "Access Reviews & Certification",
-                desc: "Quarterly access certification workflows. Automated reminders for managers. Revocation for inactive accounts."
+                title: "Access Governance (Roadmap)",
+                desc: "Role-based access controls, revocation workflows, and auditable admin actions designed into the tenant foundation."
               }
             ].map((item, i) => (
               <motion.div
@@ -1728,7 +1726,7 @@ export default function LandingPage() {
               className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-purple-500/20 text-purple-300 text-sm font-bold uppercase tracking-wider mb-6"
             >
               <Cpu size={16} />
-              Agentic AI Platform
+              Human-in-the-Loop AI Roadmap
             </motion.div>
             <motion.h2
               initial={{ opacity: 0, y: 20 }}
@@ -1737,7 +1735,7 @@ export default function LandingPage() {
               transition={{ delay: 0.1 }}
               className="text-4xl lg:text-5xl font-bold tracking-tight mb-6"
             >
-              AI Agents That Actually <span className="text-purple-400">Help</span>
+              AI Assistants That <span className="text-purple-400">Draft, Never Overstep</span>
             </motion.h2>
             <motion.p
               initial={{ opacity: 0, y: 20 }}
@@ -1746,75 +1744,88 @@ export default function LandingPage() {
               transition={{ delay: 0.2 }}
               className="text-xl text-zinc-400 max-w-3xl mx-auto"
             >
-              Not chatbots. Autonomous agents that handle routine work, surface insights, and coordinate across your entire operation—always with human oversight.
+              Server-side AI workflows built to propose, summarize, and classify operational data—with explicit human confirmation and manual fallbacks on every write.
             </motion.p>
           </div>
 
-          {/* AI Agents showcase */}
+          {/* AI Assistants showcase */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mb-16">
-            {[
-              {
-                icon: Warehouse,
-                title: "Inventory Intelligence",
-                color: "cyan",
-                desc: "Vision-based counting from photos. Predictive ordering with sale alerts. Automatic donor outreach when stock is low.",
-                example: "AI detected low body wash and found a 28% off sale. Recommended stocking up for December flu season."
-              },
-              {
-                icon: Award,
-                title: "Grant Scout & Writer",
-                color: "amber",
-                desc: "Auto-discovers relevant grants from 50+ sources. Drafts applications using your agency's live data and past proposals.",
-                example: "Found HUD CoC opportunity with 95% match score. Drafted executive summary using 2025 program metrics."
-              },
-              {
-                icon: Users,
-                title: "HR & Scheduling Agent",
-                color: "emerald",
-                desc: "Optimizes shift coverage, tracks compliance expirations, and screens applicants against position requirements.",
-                example: "TB test expiring for 3 staff next week. Auto-scheduled renewal appointments and found coverage."
-              },
-              {
-                icon: BarChart3,
-                title: "Risk & Outcome Predictor",
-                color: "rose",
-                desc: "Identifies clients at risk of returning to homelessness. Surfaces barrier patterns. Recommends interventions.",
-                example: "Client missed 2 appointments + no case note in 30 days = 85% return risk. Suggested wellness check."
-              },
-              {
-                icon: FileCheck,
-                title: "Compliance Monitor",
-                color: "blue",
-                desc: "Continuously checks data quality, deadline alerts, and regulatory requirements. Generates reports automatically.",
-                example: "HUD APR due in 15 days. Compiled 94% of required data. Flagged 6 records needing case manager review."
-              },
-              {
-                icon: Zap,
-                title: "Action Button Processor",
-                color: "purple",
-                desc: "Routes natural language requests to the right systems. Extracts structured data from voice, photo, and text.",
-                example: "\"Heater broken in Dorm B\" → Maintenance ticket + facilities alert + client comfort check scheduled."
-              }
-            ].map((agent, i) => (
-              <motion.div
-                key={i}
-                initial={{ opacity: 0, y: 30 }}
-                whileInView={{ opacity: 1, y: 0 }}
-                viewport={{ once: true }}
-                transition={{ delay: i * 0.1 }}
-                whileHover={{ y: -5 }}
-                className="bg-white/5 backdrop-blur border border-white/10 rounded-2xl p-6 hover:bg-white/10 transition-all"
-              >
-                <div className={`w-12 h-12 rounded-xl bg-${agent.color}-500/20 flex items-center justify-center mb-4`}>
-                  <agent.icon size={24} className={`text-${agent.color}-400`} />
-                </div>
-                <h4 className="font-bold text-lg mb-2">{agent.title}</h4>
-                <p className="text-sm text-zinc-400 mb-4">{agent.desc}</p>
-                <div className="bg-zinc-800/50 rounded-lg p-3 text-xs text-zinc-300 italic border-l-2 border-purple-500">
-                  "{agent.example}"
-                </div>
-              </motion.div>
-            ))}
+            {(() => {
+              const agentColorClasses: Record<string, { bg: string; text: string }> = {
+                cyan: { bg: "bg-cyan-500/20", text: "text-cyan-400" },
+                amber: { bg: "bg-amber-500/20", text: "text-amber-400" },
+                emerald: { bg: "bg-emerald-500/20", text: "text-emerald-400" },
+                rose: { bg: "bg-rose-500/20", text: "text-rose-400" },
+                blue: { bg: "bg-blue-500/20", text: "text-blue-400" },
+                purple: { bg: "bg-purple-500/20", text: "text-purple-400" },
+              };
+              return [
+                {
+                  icon: Warehouse,
+                  title: "Inventory Intelligence (Pilot)",
+                  color: "cyan",
+                  desc: "AI-assisted pile counting from photos and reorder suggestions—always editable and backed by manual entry.",
+                  example: "Illustrative workflow: Photo count drafts quantities for staff verification before updating stock."
+                },
+                {
+                  icon: Award,
+                  title: "Grant Discovery & Drafting (Roadmap)",
+                  color: "amber",
+                  desc: "Planned grant opportunity tracking and proposal drafting from verified, aggregated program metrics.",
+                  example: "Roadmap concept: Draft executive summaries for human editing and leadership sign-off."
+                },
+                {
+                  icon: Users,
+                  title: "HR & Coverage Insights (Roadmap)",
+                  color: "emerald",
+                  desc: "Planned reminders for expiring certifications and shift coverage gaps across sites.",
+                  example: "Roadmap concept: Highlight upcoming renewals so managers can schedule coverage."
+                },
+                {
+                  icon: BarChart3,
+                  title: "Outcome & Barrier Summaries (Roadmap)",
+                  color: "rose",
+                  desc: "Future decision-support summaries gated behind caseload privacy controls and human review.",
+                  example: "Roadmap concept: Surface missed follow-ups for case manager review—never automated decisions."
+                },
+                {
+                  icon: FileCheck,
+                  title: "Data Quality Checks (Roadmap)",
+                  color: "blue",
+                  desc: "Planned validation helpers to flag missing fields before funder or HMIS reporting deadlines.",
+                  example: "Roadmap concept: Flag incomplete operational fields for staff verification prior to export."
+                },
+                {
+                  icon: Zap,
+                  title: "Action Assistant (Prototype)",
+                  color: "purple",
+                  desc: "Turns plain-language text notes into structured draft logs and tasks for staff review.",
+                  example: "Prototype workflow: \"Heater noisy in Dorm B\" drafts a maintenance task for confirmation."
+                }
+              ].map((agent, i) => {
+                const agentColors = agentColorClasses[agent.color] || agentColorClasses.blue;
+                return (
+                  <motion.div
+                    key={i}
+                    initial={{ opacity: 0, y: 30 }}
+                    whileInView={{ opacity: 1, y: 0 }}
+                    viewport={{ once: true }}
+                    transition={{ delay: i * 0.1 }}
+                    whileHover={{ y: -5 }}
+                    className="bg-white/5 backdrop-blur border border-white/10 rounded-2xl p-6 hover:bg-white/10 transition-all"
+                  >
+                    <div className={`w-12 h-12 rounded-xl ${agentColors.bg} flex items-center justify-center mb-4`}>
+                      <agent.icon size={24} className={agentColors.text} />
+                    </div>
+                    <h4 className="font-bold text-lg mb-2">{agent.title}</h4>
+                    <p className="text-sm text-zinc-400 mb-4">{agent.desc}</p>
+                    <div className="bg-zinc-800/50 rounded-lg p-3 text-xs text-zinc-300 italic border-l-2 border-purple-500">
+                      {agent.example}
+                    </div>
+                  </motion.div>
+                );
+              });
+            })()}
           </div>
 
           {/* Human-in-the-loop highlight */}
@@ -1831,10 +1842,10 @@ export default function LandingPage() {
               <div>
                 <h3 className="text-2xl font-bold mb-3">Always Human-in-the-Loop</h3>
                 <p className="text-zinc-300 leading-relaxed mb-4">
-                  AI agents research, recommend, and draft—but humans make every important decision. No auto-orders without approval. No client outreach without review. No reports submitted without sign-off.
+                  AI assists with drafting, extraction, and recommendations—but humans authorize every write and external action. Every AI workflow degrades cleanly to manual entry when AI is unavailable.
                 </p>
                 <div className="flex flex-wrap gap-3">
-                  {["AI Recommends", "Human Decides", "System Executes", "Audit Logs Everything"].map((tag, i) => (
+                  {["AI Proposes", "Human Reviews & Edits", "Explicit Approval", "Manual Fallback Ready"].map((tag, i) => (
                     <span key={i} className="px-3 py-1 bg-white/10 rounded-full text-sm font-medium">
                       {tag}
                     </span>
@@ -1850,25 +1861,25 @@ export default function LandingPage() {
       <section className="py-24 px-6 bg-zinc-50">
         <div className="max-w-7xl mx-auto">
           <SectionHeader
-            eyebrow="Integrations"
-            title="Connects With Your Entire Ecosystem"
-            description="ActionOS integrates with 50+ tools and services. From accounting to government systems, everything works together."
+            eyebrow="Ecosystem & Roadmap"
+            title="Core Services Today, Planned Ecosystem Ahead"
+            description="ActionOS currently integrates Clerk for authentication and Google Gemini server-side for AI workflows, with additional storage, communications, and reporting integrations planned on the roadmap."
           />
 
           <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-4 mb-16">
             {[
-              { name: "Clerk", category: "Auth" },
-              { name: "Twilio", category: "SMS" },
-              { name: "SendGrid", category: "Email" },
-              { name: "Stripe", category: "Payments" },
-              { name: "QuickBooks", category: "Accounting" },
-              { name: "Google Gemini", category: "AI" },
-              { name: "HUD HDX", category: "Compliance" },
-              { name: "HMIS", category: "Data" },
-              { name: "Slack", category: "Comms" },
-              { name: "S3", category: "Storage" },
-              { name: "Cloudflare", category: "CDN" },
-              { name: "DataDog", category: "Monitoring" }
+              { name: "Clerk", category: "Auth (Active)" },
+              { name: "Google Gemini", category: "AI (Active)" },
+              { name: "PostgreSQL", category: "DB (Planned)" },
+              { name: "Twilio", category: "SMS (Roadmap)" },
+              { name: "SendGrid", category: "Email (Roadmap)" },
+              { name: "Stripe", category: "Billing (Roadmap)" },
+              { name: "QuickBooks", category: "Accounting (Roadmap)" },
+              { name: "HUD HDX", category: "Reporting (Roadmap)" },
+              { name: "HMIS", category: "Data (Roadmap)" },
+              { name: "Slack", category: "Comms (Roadmap)" },
+              { name: "S3", category: "Storage (Roadmap)" },
+              { name: "Cloudflare", category: "CDN (Roadmap)" }
             ].map((integration, i) => (
               <motion.div
                 key={i}
@@ -1888,57 +1899,57 @@ export default function LandingPage() {
                 <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-blue-50 flex items-center justify-center">
                   <Settings size={32} className="text-blue-600" />
                 </div>
-                <h4 className="font-bold mb-2">Open API</h4>
-                <p className="text-sm text-zinc-500">RESTful API with comprehensive documentation. Build custom integrations.</p>
+                <h4 className="font-bold mb-2">Typed API Architecture</h4>
+                <p className="text-sm text-zinc-500">Server-enforced REST APIs designed around shared contracts and tenant-scoped permissions.</p>
               </div>
               <div className="text-center">
                 <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-purple-50 flex items-center justify-center">
                   <Webhook size={32} className="text-purple-600" />
                 </div>
-                <h4 className="font-bold mb-2">Webhooks</h4>
-                <p className="text-sm text-zinc-500">Real-time event notifications. Connect to Zapier, Make, or custom endpoints.</p>
+                <h4 className="font-bold mb-2">Event Hooks (Roadmap)</h4>
+                <p className="text-sm text-zinc-500">Planned event webhooks and verified delivery receipts for operational workflows.</p>
               </div>
               <div className="text-center">
                 <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-emerald-50 flex items-center justify-center">
                   <Database size={32} className="text-emerald-600" />
                 </div>
-                <h4 className="font-bold mb-2">Data Export</h4>
-                <p className="text-sm text-zinc-500">Full data portability. Export to CSV, Excel, or direct database access.</p>
+                <h4 className="font-bold mb-2">Data Portability</h4>
+                <p className="text-sm text-zinc-500">Built on standard relational schemas so agencies retain ownership and exportability of their data.</p>
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Testimonials Section */}
+      {/* Early-Access Pilot Section */}
       <section className="py-24 px-6">
         <div className="max-w-7xl mx-auto">
           <SectionHeader
-            eyebrow="Testimonials"
-            title="Loved by Nonprofit Leaders"
-            description="See what executive directors, program managers, and front-line staff say about ActionOS."
+            eyebrow="Early-Access Pilot"
+            title="Built Transparently With Nonprofit Operators"
+            description="We are partnering with early-access agencies to harden core operational workflows first, before expanding into regulated client and medical records."
           />
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-            <TestimonialCard
-              quote="ActionOS cut our administrative time by 60%. Staff actually spend time with clients now instead of fighting spreadsheets. The AI action button is revolutionary—our float staff just speak their observations and the system handles the rest."
-              author="Sarah Chen"
-              role="Executive Director"
-              organization="Mid-Valley Community Services"
+            <PilotHighlightCard
+              eyebrow="Phase 1 — Operational Pilot"
+              title="Non-PHI Workflows First"
+              description="Our initial pilot focuses on inventory management, facility operations, shift logs, and bed counts—delivering dependable daily utility without prematurely exposing sensitive resident records."
+              icon={Warehouse}
               delay={0}
             />
-            <TestimonialCard
-              quote="The grant writing AI found three opportunities we would have missed, and the auto-drafted application using our actual program data saved us weeks of work. We got the HUD CoC renewal submitted two weeks early for the first time ever."
-              author="Marcus Williams"
-              role="Grants Manager"
-              organization="Portland Housing Alliance"
+            <PilotHighlightCard
+              eyebrow="Phase 2 — Verified Hardening"
+              title="Security & Audit Gates Before PHI"
+              description="Multi-tenant isolation, server-verified authentication, field-level encryption, append-only audit logs, legal applicability review, and required BAAs must pass verification before production PHI is enabled."
+              icon={Shield}
               delay={0.1}
             />
-            <TestimonialCard
-              quote="As a float staff member, I used to spend an hour every shift just doing paperwork. Now I snap photos of inventory, speak case notes, and the AI routes everything. I actually have time to talk to residents."
-              author="Jennifer Martinez"
-              role="Lead Float Site Assistant"
-              organization="ARCHES Lodge"
+            <PilotHighlightCard
+              eyebrow="Phase 3 — Unified Workspace"
+              title="One Customizable Staff Dashboard"
+              description="Rather than maintaining separate hardcoded dashboards per title, ActionOS is unifying staff tools into one permission-aware modular shell with role templates and user-customizable layouts."
+              icon={Layout}
               delay={0.2}
             />
           </div>
@@ -1949,60 +1960,56 @@ export default function LandingPage() {
       <section id="pricing" className="py-24 bg-zinc-50 px-6">
         <div className="max-w-7xl mx-auto">
           <SectionHeader
-            eyebrow="Pricing"
-            title="Simple, Transparent Pricing"
-            description="Choose the plan that fits your organization. All plans include core features, security, and support."
+            eyebrow="Early-Access Plans"
+            title="Planned Pilot &amp; Commercial Tiers"
+            description="ActionOS is currently in early access. The tiers below reflect our planned packaging as core operational modules graduate through verified release gates."
           />
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-8 max-w-5xl mx-auto">
             <PricingTier
-              name="Starter"
+              name="Starter (Planned)"
               price="$299"
-              description="For small agencies with 1-2 locations"
+              description="Targeted for small agencies with 1-2 locations"
               features={[
                 "Up to 25 staff users",
-                "2 locations",
-                "Core dashboards",
-                "Basic AI features",
-                "Email support",
-                "Standard integrations"
+                "Up to 2 locations",
+                "Unified modular workspace (core ops)",
+                "Inventory & facility workflows",
+                "Human-reviewed AI drafting",
+                "Email support"
               ]}
-              cta="Start Free Trial"
+              cta="Request Pilot Info"
               delay={0}
             />
             <PricingTier
-              name="Professional"
+              name="Professional (Planned)"
               price="$799"
-              description="For growing agencies with 3-10 locations"
+              description="Targeted for growing agencies with 3-10 locations"
               features={[
                 "Up to 100 staff users",
-                "10 locations",
-                "All 12+ dashboards",
-                "Full AI agent suite",
-                "Priority support",
-                "Advanced integrations",
-                "Custom fields & workflows",
-                "HIPAA compliance tools"
+                "Up to 10 locations",
+                "Custom role templates & widget grants",
+                "Expanded operational modules as released",
+                "Priority pilot onboarding",
+                "Audit log visibility (roadmap)"
               ]}
-              cta="Start Free Trial"
+              cta="Join Early-Access Pilot"
               popular={true}
               delay={0.1}
             />
             <PricingTier
-              name="Enterprise"
+              name="Enterprise (Planned)"
               price="Custom"
-              description="For large networks and statewide systems"
+              description="Targeted for larger networks and multi-program agencies"
               features={[
-                "Unlimited staff users",
-                "Unlimited locations",
-                "White-label options",
-                "Dedicated success manager",
-                "24/7 phone support",
-                "Custom integrations",
-                "SOC 2 audit support",
-                "On-premise deployment option"
+                "Custom user & location limits",
+                "Dedicated pilot implementation support",
+                "Custom integration scoping",
+                "Compliance & BAA review roadmap",
+                "Data migration assistance",
+                "Tailored deployment review"
               ]}
-              cta="Contact Sales"
+              cta="Contact Team"
               delay={0.2}
             />
           </div>
@@ -2013,9 +2020,9 @@ export default function LandingPage() {
             viewport={{ once: true }}
             className="mt-12 text-center"
           >
-            <p className="text-zinc-500 mb-4">All plans include:</p>
+            <p className="text-zinc-500 mb-4">Our early-access commitments:</p>
             <div className="flex flex-wrap justify-center gap-4">
-              {["99.95% Uptime SLA", "Daily Backups", "SSL Encryption", "API Access", "Mobile Apps", "Regular Updates"].map((item, i) => (
+              {["Transparent Roadmap", "Human-Reviewed AI", "Non-PHI Pilot First", "Standard Data Export", "Manual AI Fallbacks", "Direct Feedback Loop"].map((item, i) => (
                 <span key={i} className="flex items-center gap-2 text-sm text-zinc-600">
                   <CheckCircle2 size={16} className="text-emerald-500" />
                   {item}
@@ -2037,28 +2044,28 @@ export default function LandingPage() {
           <div className="bg-white rounded-3xl border border-zinc-200 p-8">
             {[
               {
-                question: "How long does implementation take?",
-                answer: "Most agencies are fully operational within 4-6 weeks. We provide data migration assistance, staff training, and dedicated onboarding support. Custom configurations for complex multi-site organizations may take 8-10 weeks."
+                question: "What stage of development is ActionOS in today?",
+                answer: "ActionOS is an active early-access prototype moving through structured security, data durability, and workflow verification gates. Our initial commercial pilot focuses on non-PHI operational workflows such as inventory, facilities, shift logs, and bed counts."
               },
               {
-                question: "Is our data really HIPAA compliant?",
-                answer: "Yes. ActionOS implements all HIPAA technical safeguards: AES-256 encryption at rest, TLS 1.3 in transit, unique user IDs, automatic session timeout, comprehensive audit logs, and role-based access controls. We can sign BAAs and provide compliance documentation for your audits."
+                question: "Is ActionOS currently HIPAA, SOC 2, or HUD HMIS certified?",
+                answer: "No. ActionOS is not yet HIPAA, SOC 2 Type II, or HUD HMIS certified, and must not be used to store real resident PHI in its current prototype stage. Encryption at rest, append-only audit logging, legal applicability review, and required vendor BAAs are gated milestones on our roadmap prior to handling sensitive records."
               },
               {
-                question: "Can we customize for our specific workflows?",
-                answer: "Absolutely. ActionOS is built for customization. Create custom roles, define your location hierarchy, configure intake forms, set up custom fields, and build workflows that match how your agency actually operates."
+                question: "How does the unified modular dashboard work?",
+                answer: "Rather than maintaining separate disconnected dashboards for every job title, ActionOS is building a single customizable, permission-aware staff workspace. Organizations start with role-based module templates, admins can grant individual widgets as needed, and staff can tailor permitted layouts—while residents use a separate, simpler self-service portal."
               },
               {
-                question: "What happens if we want to leave?",
-                answer: "Your data is always yours. We provide full data export in standard formats (CSV, JSON, SQL) at any time. No lock-in, no hidden fees, no data held hostage. We even provide migration assistance to help you transition if needed."
+                question: "What happens if we want to export our data?",
+                answer: "Your organization retains ownership of its operational data. ActionOS is designed around standard relational schemas with planned structured export capabilities so you are never locked in."
               },
               {
-                question: "How does the AI protect client privacy?",
-                answer: "All AI processing happens within our secure environment. No client data is sent to third-party AI services. We use anonymized data for training and have strict data handling protocols. PII/PHI is automatically redacted from AI training data."
+                question: "How does AI work and what third-party services are used?",
+                answer: "ActionOS uses the Google Gemini API server-side (API keys are never exposed in client bundles) to draft, classify, and summarize operational inputs with human review and manual fallbacks. Because third-party AI APIs are used, real resident PII/PHI must not be submitted until privacy safeguards, consent policies, and applicable vendor agreements (such as BAAs) are formally in place."
               },
               {
-                question: "Do you offer discounts for small nonprofits?",
-                answer: "Yes. We have special pricing for agencies with annual budgets under $1M, as well as discounts for multi-year commitments. We also offer grant-funded implementation—our grants team can help you find funding to cover ActionOS costs."
+                question: "Is the SOS swipe feature ready for real emergencies?",
+                answer: "No. The current incident swipe control is strictly a non-emergency prototype that logs a database record only and does not notify staff or emergency services. Verified delivery, acknowledgment, and escalation are planned for a later release—always call 911 in an emergency."
               }
             ].map((faq, i) => (
               <FAQItem
@@ -2102,7 +2109,7 @@ export default function LandingPage() {
             viewport={{ once: true }}
             className="text-4xl lg:text-5xl font-bold mb-6"
           >
-            Ready to Transform Your Agency?
+            Interested in Shaping ActionOS?
           </motion.h2>
           <motion.p 
             initial={{ opacity: 0, y: 30 }}
@@ -2111,7 +2118,7 @@ export default function LandingPage() {
             transition={{ delay: 0.1 }}
             className="text-xl text-blue-100 mb-10 max-w-2xl mx-auto"
           >
-            Join hundreds of nonprofits already using ActionOS to multiply their impact. Start your free 30-day trial today.
+            Explore the early-access prototype or connect with our team to discuss our upcoming non-PHI operational pilot for shelters and community action agencies.
           </motion.p>
           
           <motion.div 
@@ -2128,7 +2135,7 @@ export default function LandingPage() {
                   whileTap={{ scale: 0.95 }}
                   className="px-8 py-4 bg-white text-blue-600 rounded-xl font-bold text-lg hover:bg-zinc-100 transition-all flex items-center justify-center gap-2 shadow-xl"
                 >
-                  Start Free Trial
+                  Open Early-Access Prototype
                   <ArrowRight size={20} />
                 </motion.button>
               </SignInButton>
@@ -2146,13 +2153,14 @@ export default function LandingPage() {
               </Link>
             </SignedIn>
             
-            <motion.button 
+            <motion.a 
+              href="#compliance"
               whileHover={{ scale: 1.05 }}
               whileTap={{ scale: 0.95 }}
               className="px-8 py-4 bg-transparent border-2 border-white text-white rounded-xl font-bold text-lg hover:bg-white/10 transition-all"
             >
-              Schedule Demo
-            </motion.button>
+              Review Security Roadmap
+            </motion.a>
           </motion.div>
 
           <motion.p 
@@ -2162,7 +2170,7 @@ export default function LandingPage() {
             transition={{ delay: 0.4 }}
             className="mt-8 text-sm text-blue-200"
           >
-            No credit card required • Setup assistance included • Cancel anytime
+            Non-PHI operational pilot first • Transparent release gates • Human-in-the-loop AI
           </motion.p>
         </div>
       </section>
@@ -2177,7 +2185,7 @@ export default function LandingPage() {
                 <span className="font-bold text-xl tracking-tight">Action<span className="text-blue-400">OS</span></span>
               </div>
               <p className="text-sm text-zinc-400 leading-relaxed mb-4">
-                The complete operating system for homeless services agencies, shelters, and community action organizations.
+                An operations platform in active development for homeless services agencies, shelters, and community action organizations.
               </p>
               <div className="flex gap-3">
                 {[Twitter, Linkedin, Github, Instagram].map((Icon, i) => (
@@ -2223,13 +2231,13 @@ export default function LandingPage() {
           
           <div className="pt-8 border-t border-zinc-800 flex flex-col md:flex-row justify-between items-center gap-4">
             <p className="text-sm text-zinc-500">
-              © 2026 ActionOS. Built with ❤️ for the nonprofit community.
+              © 2026 Action-OS. Built for the nonprofit community.
             </p>
             <div className="flex gap-6 text-sm text-zinc-500">
               <a href="#" className="hover:text-white transition-colors">Privacy Policy</a>
               <a href="#" className="hover:text-white transition-colors">Terms of Service</a>
               <a href="#" className="hover:text-white transition-colors">Cookie Policy</a>
-              <a href="#" className="hover:text-white transition-colors">Security</a>
+              <a href="#compliance" className="hover:text-white transition-colors">Security Roadmap</a>
             </div>
           </div>
         </div>

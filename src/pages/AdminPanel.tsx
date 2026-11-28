@@ -9,16 +9,21 @@ import {
 
 export default function AdminPanel() {
   const [activeTab, setActiveTab] = useState("overview");
-  const [users, setUsers] = useState([]);
-  const [locations, setLocations] = useState([]);
-  const [inventory, setInventory] = useState([]);
-  const [maintenance, setMaintenance] = useState([]);
-  const [clients, setClients] = useState([]);
-  const [outreachInteractions, setOutreachInteractions] = useState([]);
+  const [users, setUsers] = useState<any[]>([]);
+  const [locations, setLocations] = useState<any[]>([]);
+  const [inventory, setInventory] = useState<any[]>([]);
+  const [maintenance, setMaintenance] = useState<any[]>([]);
+  const [clients, setClients] = useState<any[]>([]);
+  const [outreachInteractions, setOutreachInteractions] = useState<any[]>([]);
+  const [loadedState, setLoadedState] = useState({
+    users: false,
+    locations: false,
+    inventory: false,
+    clients: false,
+  });
   const [outreachNote, setOutreachNote] = useState("");
   const [outreachLocation, setOutreachLocation] = useState("");
   const [isProcessingOutreach, setIsProcessingOutreach] = useState(false);
-  const [isDrafting, setIsDrafting] = useState(false);
   
   const [showAddUser, setShowAddUser] = useState(false);
   const [showEditUser, setShowEditUser] = useState<any>(null);
@@ -57,12 +62,42 @@ export default function AdminPanel() {
   const [assignRoomsList, setAssignRoomsList] = useState([]);
 
   useEffect(() => {
-    fetch("/api/admin/users").then(r => r.json()).then(setUsers);
-    fetch("/api/admin/locations").then(r => r.json()).then(setLocations);
-    fetch("/api/inventory").then(r => r.json()).then(setInventory);
-    fetch("/api/maintenance").then(r => r.json()).then(setMaintenance);
-    fetch("/api/clients").then(r => r.json()).then(setClients);
-    fetch("/api/outreach").then(r => r.json()).then(setOutreachInteractions);
+    fetch("/api/admin/users")
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then(data => {
+        setUsers(Array.isArray(data) ? data : []);
+        setLoadedState(prev => ({ ...prev, users: true }));
+      })
+      .catch(() => {});
+    fetch("/api/admin/locations")
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then(data => {
+        setLocations(Array.isArray(data) ? data : []);
+        setLoadedState(prev => ({ ...prev, locations: true }));
+      })
+      .catch(() => {});
+    fetch("/api/inventory")
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then(data => {
+        setInventory(Array.isArray(data) ? data : []);
+        setLoadedState(prev => ({ ...prev, inventory: true }));
+      })
+      .catch(() => {});
+    fetch("/api/maintenance")
+      .then(r => (r.ok ? r.json() : []))
+      .then(data => setMaintenance(Array.isArray(data) ? data : []))
+      .catch(() => {});
+    fetch("/api/clients")
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then(data => {
+        setClients(Array.isArray(data) ? data : []);
+        setLoadedState(prev => ({ ...prev, clients: true }));
+      })
+      .catch(() => {});
+    fetch("/api/outreach")
+      .then(r => (r.ok ? r.json() : []))
+      .then(data => setOutreachInteractions(Array.isArray(data) ? data : []))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -217,11 +252,6 @@ export default function AdminPanel() {
     }
   };
 
-  const handleDraftGrant = () => {
-    setIsDrafting(true);
-    setTimeout(() => setIsDrafting(false), 3000);
-  };
-
   const tabs = [
     { id: "overview", label: "Overview", icon: BarChart3 },
     { id: "users", label: "Users", icon: Users },
@@ -232,6 +262,8 @@ export default function AdminPanel() {
     { id: "maintenance", label: "Maintenance", icon: Wrench },
     { id: "hmis", label: "HMIS", icon: ShieldCheck },
   ];
+
+  const hmisLinkedClients = clients.filter((c: any) => Boolean(c.hmis_id));
 
   return (
     <div className="p-6 md:p-10 max-w-7xl mx-auto">
@@ -269,45 +301,67 @@ export default function AdminPanel() {
             <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-10">
               <div className="bg-white p-6 rounded-3xl shadow-sm border border-zinc-200">
                 <p className="text-sm text-zinc-500 font-medium mb-2 uppercase tracking-wider">Total Clients</p>
-                <p className="text-4xl font-bold">1,248</p>
+                <p className="text-4xl font-bold">{loadedState.clients ? clients.length : "—"}</p>
               </div>
               <div className="bg-white p-6 rounded-3xl shadow-sm border border-zinc-200">
                 <p className="text-sm text-zinc-500 font-medium mb-2 uppercase tracking-wider">Active Staff</p>
-                <p className="text-4xl font-bold">{users.length}</p>
+                <p className="text-4xl font-bold">{loadedState.users ? users.length : "—"}</p>
               </div>
               <div className="bg-white p-6 rounded-3xl shadow-sm border border-zinc-200">
                 <p className="text-sm text-zinc-500 font-medium mb-2 uppercase tracking-wider">Locations</p>
-                <p className="text-4xl font-bold">{locations.length}</p>
+                <p className="text-4xl font-bold">{loadedState.locations ? locations.length : "—"}</p>
               </div>
               <div className="bg-white p-6 rounded-3xl shadow-sm border border-zinc-200">
-                <p className="text-sm text-zinc-500 font-medium mb-2 uppercase tracking-wider">Inventory Value</p>
-                <p className="text-4xl font-bold text-emerald-600">$42k</p>
+                <p className="text-sm text-zinc-500 font-medium mb-2 uppercase tracking-wider">Tracked Inventory Items</p>
+                <p className="text-4xl font-bold text-emerald-600">{loadedState.inventory ? inventory.length : "—"}</p>
               </div>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
               <section className="bg-white p-8 rounded-3xl shadow-sm border border-zinc-200">
-                <h2 className="text-xl font-bold flex items-center gap-2 mb-6">
-                  <Sparkles className="text-purple-500" size={24} />
-                  AI Grant Drafter
-                </h2>
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <h2 className="text-xl font-bold flex items-center gap-2">
+                    <Sparkles className="text-purple-500" size={24} />
+                    AI Grant Drafter
+                  </h2>
+                  <span className="px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-bold uppercase tracking-wider">
+                    Prototype — Coming Soon
+                  </span>
+                </div>
+                <p className="text-sm text-zinc-500 mb-6">
+                  Human-reviewed grant drafting is planned for a future release and is not yet connected to a live generation backend.
+                </p>
                 <button 
-                  onClick={handleDraftGrant}
-                  disabled={isDrafting}
-                  className="w-full py-4 bg-purple-600 hover:bg-purple-700 text-white rounded-xl font-bold transition-colors flex items-center justify-center gap-2"
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  className="w-full py-4 bg-zinc-200 text-zinc-500 rounded-xl font-bold cursor-not-allowed flex items-center justify-center gap-2"
                 >
-                  {isDrafting ? "Analyzing Metrics..." : "Generate Proposal Draft"}
+                  Generate Proposal Draft (Coming Soon)
                 </button>
               </section>
               <section className="bg-white p-8 rounded-3xl shadow-sm border border-zinc-200">
-                <h2 className="text-xl font-bold flex items-center gap-2 mb-6">
-                  <Download className="text-blue-500" size={24} />
-                  Compliance Exports
-                </h2>
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <h2 className="text-xl font-bold flex items-center gap-2">
+                    <Download className="text-blue-500" size={24} />
+                    Compliance Exports
+                  </h2>
+                  <span className="px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-bold uppercase tracking-wider">
+                    Prototype — Coming Soon
+                  </span>
+                </div>
+                <p className="text-sm text-zinc-500 mb-6">
+                  Verified HMIS export pipelines will be enabled after tenant isolation, audit logging, and export formatting are complete.
+                </p>
                 <div className="space-y-3">
-                  <button className="w-full p-4 bg-zinc-50 hover:bg-zinc-100 border border-zinc-200 rounded-xl text-left flex items-center justify-between">
-                    <span className="font-semibold">HMIS Monthly Roster</span>
-                    <Download size={20} className="text-zinc-400" />
+                  <button
+                    type="button"
+                    disabled
+                    aria-disabled="true"
+                    className="w-full p-4 bg-zinc-50 border border-dashed border-zinc-200 rounded-xl text-left flex items-center justify-between text-zinc-400 cursor-not-allowed"
+                  >
+                    <span className="font-semibold">HMIS Monthly Roster (Coming Soon)</span>
+                    <Download size={20} className="text-zinc-300" />
                   </button>
                 </div>
               </section>
@@ -360,10 +414,17 @@ export default function AdminPanel() {
                       <td className="px-6 py-4 text-zinc-500">{user.role_name || "None"}</td>
                       <td className="px-6 py-4 text-zinc-500">{user.location_name || "None"}</td>
                       <td className="px-6 py-4">
-                        <button onClick={() => setShowEditUser(user)} className="text-zinc-400 hover:text-blue-600 transition-colors mr-3">
+                        <button onClick={() => setShowEditUser(user)} className="text-zinc-400 hover:text-blue-600 transition-colors mr-3" title="Edit user access">
                           <Settings size={18} />
                         </button>
-                        <button className="text-zinc-400 hover:text-red-600 transition-colors">
+                        <button
+                          type="button"
+                          disabled
+                          aria-disabled="true"
+                          title="User deletion coming soon (prototype)"
+                          aria-label="Delete user (coming soon)"
+                          className="text-zinc-300 cursor-not-allowed opacity-60"
+                        >
                           <Trash2 size={18} />
                         </button>
                       </td>
@@ -548,8 +609,14 @@ export default function AdminPanel() {
           >
             <div className="p-6 border-b border-zinc-100 flex justify-between items-center">
               <h2 className="text-xl font-bold">Maintenance Requests</h2>
-              <button className="bg-zinc-100 hover:bg-zinc-200 text-zinc-700 px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2">
-                <Plus size={18} /> New Request
+              <button
+                type="button"
+                disabled
+                aria-disabled="true"
+                title="Creating maintenance requests from Admin Panel is coming soon (prototype)"
+                className="bg-zinc-100 text-zinc-400 px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2 cursor-not-allowed"
+              >
+                <Plus size={18} /> New Request (Coming Soon)
               </button>
             </div>
             <div className="overflow-x-auto">
@@ -602,37 +669,55 @@ export default function AdminPanel() {
             exit={{ opacity: 0, y: -10 }}
             className="bg-white p-8 rounded-3xl shadow-sm border border-zinc-200"
           >
-            <div className="flex items-center gap-4 mb-8">
-              <div className="p-4 bg-emerald-100 text-emerald-600 rounded-3xl">
-                <ShieldCheck size={32} />
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
+              <div className="flex items-center gap-4">
+                <div className="p-4 bg-amber-100 text-amber-700 rounded-3xl">
+                  <ShieldCheck size={32} />
+                </div>
+                <div>
+                  <h2 className="text-2xl font-bold">HMIS & Compliance Readiness</h2>
+                  <p className="text-zinc-500">Prototype compliance view — encryption, verified audit trails, and HMIS exports are in development</p>
+                </div>
               </div>
-              <div>
-                <h2 className="text-2xl font-bold">HMIS Compliance & HIPAA</h2>
-                <p className="text-zinc-500">Secure, encrypted homelessness information management</p>
-              </div>
+              <span className="self-start sm:self-center px-3 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-bold uppercase tracking-wider">
+                Prototype — Not Production PHI Ready
+              </span>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
               <div className="p-6 bg-zinc-50 rounded-3xl border border-zinc-200">
                 <h3 className="font-bold mb-4 flex items-center gap-2">
                   <ClipboardList size={20} className="text-blue-600" />
-                  Recent Records
+                  Clients With HMIS IDs ({loadedState.clients ? hmisLinkedClients.length : "—"})
                 </h3>
-                <div className="space-y-3">
-                  <div className="p-3 bg-white rounded-xl border border-zinc-100 text-sm flex justify-between items-center">
-                    <span className="font-mono text-zinc-400">#REC-8291</span>
-                    <span className="text-zinc-500">Updated 2h ago</span>
+                {hmisLinkedClients.length > 0 ? (
+                  <div className="space-y-3">
+                    {hmisLinkedClients.slice(0, 5).map((client: any) => (
+                      <div key={client.id} className="p-3 bg-white rounded-xl border border-zinc-100 text-sm flex justify-between items-center">
+                        <span className="font-mono text-zinc-700">{client.hmis_id}</span>
+                        <span className="text-zinc-500">{client.firstName} {client.lastName}</span>
+                      </div>
+                    ))}
                   </div>
-                  <div className="p-3 bg-white rounded-xl border border-zinc-100 text-sm flex justify-between items-center">
-                    <span className="font-mono text-zinc-400">#REC-8290</span>
-                    <span className="text-zinc-500">Updated 5h ago</span>
+                ) : (
+                  <div className="p-4 bg-white rounded-xl border border-dashed border-zinc-200 text-sm text-zinc-500">
+                    No HMIS-linked client records found. Live HMIS export and validation workflows are planned for a future release.
                   </div>
-                </div>
+                )}
               </div>
               <div className="p-6 bg-zinc-50 rounded-3xl border border-zinc-200">
-                <h3 className="font-bold mb-4">Security Audit</h3>
-                <p className="text-sm text-zinc-600 mb-4">All data access is logged and HIPAA compliant. No PII is stored in plaintext.</p>
-                <button className="text-sm font-bold text-blue-600 hover:underline">View Audit Logs</button>
+                <h3 className="font-bold mb-3">Security & Audit Status</h3>
+                <p className="text-sm text-zinc-600 mb-4 leading-relaxed">
+                  Field-level PHI encryption, tamper-evident audit logging, and formal HIPAA controls are planned on the Phase 1–2 roadmap and are not yet active in this environment. Do not store real resident PHI here.
+                </p>
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  className="text-sm font-bold text-zinc-400 cursor-not-allowed"
+                >
+                  View Audit Logs (Coming Soon)
+                </button>
               </div>
             </div>
           </motion.div>
@@ -675,7 +760,14 @@ export default function AdminPanel() {
                         <button onClick={() => handleViewRooms(loc)} className="text-blue-600 hover:text-blue-800 font-medium text-sm transition-colors mr-3">
                           Manage Rooms
                         </button>
-                        <button className="text-zinc-400 hover:text-blue-600 transition-colors">
+                        <button
+                          type="button"
+                          disabled
+                          aria-disabled="true"
+                          title="Location settings coming soon (prototype)"
+                          aria-label="Location settings (coming soon)"
+                          className="text-zinc-300 cursor-not-allowed opacity-60"
+                        >
                           <Settings size={18} />
                         </button>
                       </td>
@@ -1176,13 +1268,13 @@ export default function AdminPanel() {
           >
             <div className="flex justify-between items-start mb-6">
               <div className="flex gap-6 items-start">
-                <div className="w-24 h-24 bg-zinc-100 rounded-2xl border border-zinc-200 flex flex-col items-center justify-center text-zinc-400 cursor-pointer hover:bg-zinc-200 transition-colors overflow-hidden">
+                <div className="w-24 h-24 bg-zinc-100 rounded-2xl border border-zinc-200 flex flex-col items-center justify-center text-zinc-400 overflow-hidden">
                   {showClientDetails.image_url ? (
                     <img src={showClientDetails.image_url} alt="Client" className="w-full h-full object-cover" />
                   ) : (
                     <>
                       <Camera size={24} className="mb-1" />
-                      <span className="text-[10px] font-bold uppercase tracking-wider">Add Photo</span>
+                      <span className="text-[10px] font-bold uppercase tracking-wider">No Photo</span>
                     </>
                   )}
                 </div>
@@ -1232,7 +1324,14 @@ export default function AdminPanel() {
                 <div className="bg-zinc-50 p-4 rounded-2xl border border-zinc-200 mb-6">
                   <div className="flex justify-between items-center mb-3">
                     <h3 className="text-sm font-bold text-zinc-500 uppercase">Documents & ROI</h3>
-                    <button className="text-xs font-bold text-blue-600 hover:underline">Upload Document</button>
+                    <button
+                      type="button"
+                      disabled
+                      aria-disabled="true"
+                      className="text-xs font-bold text-zinc-400 cursor-not-allowed"
+                    >
+                      Upload Document (Coming Soon)
+                    </button>
                   </div>
                   <div className="flex items-center justify-between p-3 bg-white rounded-xl border border-zinc-200">
                     <div className="flex items-center gap-2">
@@ -1242,7 +1341,14 @@ export default function AdminPanel() {
                     {showClientDetails.roi_status === 'Signed' ? (
                       <span className="text-xs font-bold text-emerald-600">Signed</span>
                     ) : (
-                      <button className="text-xs font-bold text-blue-600 hover:underline">Sign Digitally</button>
+                      <button
+                        type="button"
+                        disabled
+                        aria-disabled="true"
+                        className="text-xs font-bold text-zinc-400 cursor-not-allowed"
+                      >
+                        Sign Digitally (Coming Soon)
+                      </button>
                     )}
                   </div>
                 </div>
