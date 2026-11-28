@@ -10,7 +10,9 @@ import {
   timestamp,
   uniqueIndex,
   uuid,
+  type AnyPgColumn,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 
 // ============================================================================
 // Multi-Tenant Foundation Tables
@@ -25,7 +27,12 @@ export const organizations = pgTable(
     status: text("status").notNull().default("active"),
     planTier: text("plan_tier").notNull().default("free_full_access"),
     subscriptionStatus: text("subscription_status").notNull().default("active"),
+    organizationType: text("organization_type"),
+    timezone: text("timezone").notNull().default("UTC"),
     settingsJson: jsonb("settings_json").$type<Record<string, unknown>>().notNull().default({}),
+    createdBy: uuid("created_by").references((): AnyPgColumn => users.id, {
+      onDelete: "set null",
+    }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -87,6 +94,9 @@ export const roleDefinitions = pgTable(
   (table) => [
     index("role_definitions_org_idx").on(table.organizationId),
     uniqueIndex("role_definitions_org_key_uq").on(table.organizationId, table.key),
+    uniqueIndex("role_definitions_system_key_uq")
+      .on(table.key)
+      .where(sql`${table.organizationId} IS NULL`),
   ]
 );
 
@@ -242,9 +252,12 @@ export const dashboardTemplates = pgTable(
       .references(() => organizations.id, { onDelete: "cascade" }),
     facilityId: uuid("facility_id").references(() => facilities.id, { onDelete: "set null" }),
     roleId: uuid("role_id").references(() => roleDefinitions.id, { onDelete: "set null" }),
+    roleKey: text("role_key"),
     name: text("name").notNull(),
-    layoutJson: jsonb("layout_json").$type<Record<string, unknown>>().notNull().default({}),
+    description: text("description"),
+    layoutJson: jsonb("layout_json").$type<unknown>().notNull().default([]),
     isDefault: boolean("is_default").notNull().default(false),
+    createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -291,13 +304,14 @@ export const userDashboardLayouts = pgTable(
     templateId: uuid("template_id").references(() => dashboardTemplates.id, {
       onDelete: "set null",
     }),
-    layoutJson: jsonb("layout_json").$type<Record<string, unknown>>().notNull().default({}),
+    layoutJson: jsonb("layout_json").$type<unknown>().notNull().default([]),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     index("user_dashboard_layouts_org_idx").on(table.organizationId),
     index("user_dashboard_layouts_user_idx").on(table.userId),
+    uniqueIndex("user_dashboard_layouts_org_user_uq").on(table.organizationId, table.userId),
   ]
 );
 

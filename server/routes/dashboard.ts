@@ -1,5 +1,10 @@
 import type Database from "better-sqlite3";
 import { Router, type NextFunction, type Request, type Response } from "express";
+import { isDatabaseConnectionError } from "../db/postgres.js";
+import {
+  createTenantStore,
+  type TenantStore,
+} from "../db/tenant-store.js";
 import { getAuthContext, type AuthGuards } from "../middleware/auth.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
 import { validate } from "../middleware/validate.js";
@@ -73,6 +78,13 @@ function handleDashboardError(res: Response, error: unknown, fallbackMessage: st
       ...(error.extra ?? {}),
     });
   }
+  if (isDatabaseConnectionError(error)) {
+    console.error("[Dashboard] Database unreachable:", error);
+    return res.status(503).json({
+      error: "Database is temporarily unavailable. Please try again shortly.",
+      code: "DATABASE_UNREACHABLE",
+    });
+  }
   console.error("[Dashboard] Unexpected error:", error);
   return res.status(500).json({
     error: fallbackMessage,
@@ -80,12 +92,23 @@ function handleDashboardError(res: Response, error: unknown, fallbackMessage: st
   });
 }
 
+function isTenantStore(value: TenantStore | Database.Database): value is TenantStore {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "backend" in value &&
+    typeof (value as TenantStore).getOrgEntitlementRows === "function"
+  );
+}
+
 export function createDashboardRouter(
-  db: Database.Database,
+  storeOrDb: TenantStore | Database.Database,
   auditService: AuditService,
   guards: AuthGuards
 ): Router {
-  ensureDashboardTables(db);
+  const tenantStore = isTenantStore(storeOrDb)
+    ? storeOrDb
+    : (ensureDashboardTables(storeOrDb), createTenantStore({ sqliteDb: storeOrDb }));
   const router = Router();
 
   // --------------------------------------------------------------------------
@@ -96,10 +119,10 @@ export function createDashboardRouter(
     guards.requireAuth,
     guards.requireTenant,
     requireStaffDashboardAccess,
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const authContext = getAuthContext(res);
-        const config = getDashboardConfig(db, authContext);
+        const config = await getDashboardConfig(tenantStore, authContext);
         res.json(config);
       } catch (error) {
         handleDashboardError(res, error, "Failed to load dashboard configuration.");
@@ -120,7 +143,7 @@ export function createDashboardRouter(
       try {
         const authContext = getAuthContext(res);
         const { layout: submittedLayout } = req.body as SaveLayoutInput;
-        const result = saveUserLayout(db, authContext, submittedLayout);
+        const result = await saveUserLayout(tenantStore, authContext, submittedLayout);
         const auditCtx = extractRequestAuditContext(req);
 
         await auditService.record({
@@ -155,7 +178,7 @@ export function createDashboardRouter(
     async (req, res) => {
       try {
         const authContext = getAuthContext(res);
-        const result = resetUserLayout(db, authContext);
+        const result = await resetUserLayout(tenantStore, authContext);
         const auditCtx = extractRequestAuditContext(req);
 
         await auditService.record({
@@ -188,10 +211,10 @@ export function createDashboardRouter(
     guards.requireTenant,
     requireStaffDashboardAccess,
     requireDashboardAdminAccess,
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const authContext = getAuthContext(res);
-        const result = listOrgTemplates(db, authContext.organizationId);
+        const result = await listOrgTemplates(tenantStore, authContext.organizationId);
         res.json(result);
       } catch (error) {
         handleDashboardError(res, error, "Failed to list dashboard templates.");
@@ -210,7 +233,7 @@ export function createDashboardRouter(
       try {
         const authContext = getAuthContext(res);
         const input = req.body as CreateTemplateInput;
-        const template = createTemplate(db, authContext, input);
+        const template = await createTemplate(tenantStore, authContext, input);
         const auditCtx = extractRequestAuditContext(req);
 
         await auditService.record({
@@ -249,7 +272,7 @@ export function createDashboardRouter(
         const authContext = getAuthContext(res);
         const { id } = req.params;
         const input = req.body as UpdateTemplateInput;
-        const template = updateTemplate(db, authContext, id, input);
+        const template = await updateTemplate(tenantStore, authContext, id, input);
         const auditCtx = extractRequestAuditContext(req);
 
         await auditService.record({
@@ -286,7 +309,7 @@ export function createDashboardRouter(
       try {
         const authContext = getAuthContext(res);
         const { updates } = req.body as UpdateEntitlementsInput;
-        const entitlements = updateOrgEntitlements(db, authContext, updates);
+        const entitlements = await updateOrgEntitlements(tenantStore, authContext, updates);
         const auditCtx = extractRequestAuditContext(req);
 
         await auditService.record({
@@ -319,10 +342,10 @@ export function createDashboardRouter(
     guards.requireTenant,
     requireStaffDashboardAccess,
     requireDashboardAdminAccess,
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const authContext = getAuthContext(res);
-        const members = listMemberGrants(db, authContext);
+        const members = await listMemberGrants(tenantStore, authContext);
         res.json({
           organizationId: authContext.organizationId,
           members,
@@ -345,7 +368,7 @@ export function createDashboardRouter(
         const authContext = getAuthContext(res);
         const { userId } = req.params;
         const { overrides } = req.body as UpdateUserGrantsInput;
-        const member = updateMemberGrants(db, authContext, userId, overrides);
+        const member = await updateMemberGrants(tenantStore, authContext, userId, overrides);
         const auditCtx = extractRequestAuditContext(req);
 
         await auditService.record({

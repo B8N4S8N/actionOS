@@ -121,7 +121,7 @@ describe("Drizzle SQL migrations, RLS policies, and audit immutability trigger",
       .join("\n\n");
   };
 
-  it("registers schema, RLS/audit, and DEC-15 invitation/plan-tier migrations in Drizzle journal", () => {
+  it("registers schema, RLS/audit, DEC-15, and INFRA-01 auth/tenant persistence migrations in Drizzle journal", () => {
     expect(fs.existsSync(journalPath)).toBe(true);
     const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as {
       entries: Array<{ tag: string }>;
@@ -130,6 +130,44 @@ describe("Drizzle SQL migrations, RLS policies, and audit immutability trigger",
     expect(tags).toContain("0000_init_multi_tenant_schema");
     expect(tags).toContain("0001_rls_and_audit_immutability");
     expect(tags).toContain("0002_org_invitations_and_plan_tier");
+    expect(tags).toContain("0003_auth_tenant_dashboard_persistence");
+  });
+
+  it("keeps 0003 migration aligned with schema columns, system roles seed, and narrow pre-tenant SELECT RLS", () => {
+    const m0003 = fs.readFileSync(
+      path.join(drizzleDir, "0003_auth_tenant_dashboard_persistence.sql"),
+      "utf8"
+    );
+
+    // New columns aligned with server/db/schema.ts
+    expect(m0003).toContain('"organization_type"');
+    expect(m0003).toContain('"timezone"');
+    expect(m0003).toContain('"created_by"');
+    expect(m0003).toContain('"role_key"');
+    expect(m0003).toContain('"description"');
+    expect(m0003).toContain("user_dashboard_layouts_org_user_uq");
+    expect(m0003).toContain("role_definitions_system_key_uq");
+
+    // Canonical system roles seeded idempotently
+    for (const roleKey of [
+      "org_admin",
+      "admin",
+      "director",
+      "case_manager",
+      "facilities",
+      "hr",
+      "outreach",
+      "resident",
+    ]) {
+      expect(m0003).toContain(`'${roleKey}'`);
+    }
+
+    // Narrow SELECT-only bootstrap policies (never weaken writes or tenant isolation)
+    expect(m0003).toContain("organization_memberships_self_select");
+    expect(m0003).toContain("current_setting('app.current_user_id', true)");
+    expect(m0003).toContain("organization_invitations_token_select");
+    expect(m0003).toContain("current_setting('app.invite_token_hash', true)");
+    expect(m0003).not.toMatch(/DISABLE ROW LEVEL SECURITY/i);
   });
 
   it("creates all tenant-scoped tables and foreign keys across registered migrations", () => {

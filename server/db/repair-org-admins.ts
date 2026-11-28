@@ -1,10 +1,18 @@
 import "dotenv/config";
+import { closePostgresPool, getPostgresDb, verifyPostgresConnection } from "./postgres.js";
 import { initDatabase } from "./sqlite.js";
-import { repairOrphanedOrgAdmins } from "../services/org-admin-repair.js";
+import { createTenantStore } from "./tenant-store.js";
+import {
+  repairOrphanedOrgAdmins,
+  repairOrphanedOrgAdminsWithStore,
+} from "../services/org-admin-repair.js";
 
 /**
  * Idempotent CLI utility to inspect or repair organizations that have no active
  * admin (`org_admin`, `admin`, or `super_admin`) membership.
+ *
+ * Automatically targets Postgres when `DATABASE_URL` is configured (unless `--db`
+ * is explicitly passed for a local SQLite database file).
  *
  * Usage:
  *   npx tsx server/db/repair-org-admins.ts                  # Dry-run preview (default, read-only)
@@ -37,8 +45,29 @@ function parseArgs(argv: string[]): {
   return { apply, includeDefaultOrg, dbPath };
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const { apply, includeDefaultOrg, dbPath } = parseArgs(process.argv.slice(2));
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+
+  if (!dbPath && databaseUrl) {
+    const pgDb = getPostgresDb(databaseUrl);
+    if (!pgDb) {
+      throw new Error("DATABASE_URL is configured but Postgres client could not be initialized.");
+    }
+    try {
+      await verifyPostgresConnection(pgDb);
+      const store = createTenantStore({ postgresDb: pgDb });
+      const result = await repairOrphanedOrgAdminsWithStore(store, {
+        dryRun: !apply,
+        includeDefaultOrg,
+      });
+      console.log(JSON.stringify({ backend: "postgres", ...result }, null, 2));
+    } finally {
+      await closePostgresPool();
+    }
+    return;
+  }
+
   const db = initDatabase({ dbPath, seedDefaults: false });
 
   try {
@@ -46,10 +75,13 @@ function main(): void {
       dryRun: !apply,
       includeDefaultOrg,
     });
-    console.log(JSON.stringify(result, null, 2));
+    console.log(JSON.stringify({ backend: "sqlite", ...result }, null, 2));
   } finally {
     db.close();
   }
 }
 
-main();
+main().catch((error) => {
+  console.error("[repair-org-admins] Failed:", error);
+  process.exit(1);
+});

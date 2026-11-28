@@ -1,9 +1,17 @@
+import type Database from "better-sqlite3";
 import express, { type NextFunction, type Request, type Response } from "express";
 import helmet from "helmet";
 import path from "path";
 import { getServerConfig } from "./config/env.js";
-import { getPostgresDb, type PostgresDb } from "./db/postgres.js";
+import {
+  DatabaseUnavailableError,
+  getPostgresDb,
+  isDatabaseConnectionError,
+  verifyPostgresConnection,
+  type PostgresDb,
+} from "./db/postgres.js";
 import { initDatabase } from "./db/sqlite.js";
+import { createTenantStore, type TenantStore } from "./db/tenant-store.js";
 import {
   createAuthGuards,
   createClerkSessionMiddleware,
@@ -12,11 +20,19 @@ import {
 import { createRateLimiters, type RateLimitOptions } from "./middleware/rate-limit.js";
 import { registerRoutes } from "./routes/index.js";
 import { createAuditService, type AuditService } from "./services/audit.js";
-import { repairOrphanedOrgAdmins } from "./services/org-admin-repair.js";
+import {
+  repairOrphanedOrgAdmins,
+  repairOrphanedOrgAdminsWithStore,
+} from "./services/org-admin-repair.js";
 
 export interface CreateAppOptions {
   dbPath?: string;
   databaseUrl?: string | null;
+  /**
+   * Optional Drizzle Postgres instance (used by tests to inject a Postgres test
+   * double or shared pool without modifying global environment variables).
+   */
+  postgresDb?: PostgresDb | null;
   enableVite?: boolean;
   serveStatic?: boolean;
   seedDefaults?: boolean;
@@ -38,29 +54,65 @@ export interface CreateAppOptions {
 
 export async function createApp(options: CreateAppOptions = {}): Promise<express.Express> {
   const config = getServerConfig();
-  const sqliteDb = initDatabase({
-    dbPath: options.dbPath,
-    seedDefaults: options.seedDefaults ?? true,
-  });
-
-  if (options.repairOrphanedOrgAdmins ?? true) {
-    try {
-      const repairResult = repairOrphanedOrgAdmins(sqliteDb);
-      if (repairResult.repairedOrgs.length > 0) {
-        console.info(
-          `[Auth] Repaired missing org_admin membership for ${repairResult.repairedOrgs.length} organization(s).`
-        );
-      }
-    } catch (repairErr) {
-      console.warn("[Auth] Non-fatal error during orphaned org admin repair check:", repairErr);
-    }
-  }
-
   const pgConnectionString =
     options.databaseUrl !== undefined ? options.databaseUrl : config.databaseUrl;
-  const postgresDb: PostgresDb | null = pgConnectionString
-    ? getPostgresDb(pgConnectionString)
-    : null;
+  const shouldUsePostgres = Boolean(options.postgresDb) || Boolean(pgConnectionString);
+
+  let sqliteDb: Database.Database | null = null;
+  let postgresDb: PostgresDb | null = null;
+  let tenantStore: TenantStore;
+
+  if (shouldUsePostgres) {
+    postgresDb = options.postgresDb ?? getPostgresDb(pgConnectionString ?? undefined);
+    if (!postgresDb) {
+      throw new DatabaseUnavailableError(
+        "DATABASE_URL is configured, but the PostgreSQL client could not be initialized."
+      );
+    }
+
+    // Fail fast with an honest 503-mapped error if Postgres is unreachable;
+    // never silently fall back to ephemeral /tmp SQLite on serverless.
+    await verifyPostgresConnection(postgresDb);
+    tenantStore = createTenantStore({ postgresDb });
+
+    if (options.repairOrphanedOrgAdmins ?? true) {
+      try {
+        const repairResult = await repairOrphanedOrgAdminsWithStore(tenantStore);
+        if (repairResult.repairedOrgs.length > 0) {
+          console.info(
+            `[Auth] Repaired missing org_admin membership for ${repairResult.repairedOrgs.length} organization(s) in Postgres.`
+          );
+        }
+      } catch (repairErr) {
+        if (isDatabaseConnectionError(repairErr)) {
+          throw new DatabaseUnavailableError(
+            "PostgreSQL became unreachable during startup repair check.",
+            repairErr
+          );
+        }
+        console.warn("[Auth] Non-fatal error during orphaned org admin repair check:", repairErr);
+      }
+    }
+  } else {
+    sqliteDb = initDatabase({
+      dbPath: options.dbPath,
+      seedDefaults: options.seedDefaults ?? true,
+    });
+    tenantStore = createTenantStore({ sqliteDb });
+
+    if (options.repairOrphanedOrgAdmins ?? true) {
+      try {
+        const repairResult = repairOrphanedOrgAdmins(sqliteDb);
+        if (repairResult.repairedOrgs.length > 0) {
+          console.info(
+            `[Auth] Repaired missing org_admin membership for ${repairResult.repairedOrgs.length} organization(s).`
+          );
+        }
+      } catch (repairErr) {
+        console.warn("[Auth] Non-fatal error during orphaned org admin repair check:", repairErr);
+      }
+    }
+  }
 
   const auditService: AuditService = createAuditService({
     sqliteDb,
@@ -72,6 +124,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.locals.db = sqliteDb;
   app.locals.postgresDb = postgresDb;
+  app.locals.tenantStore = tenantStore;
+  app.locals.storageBackend = tenantStore.backend;
   app.locals.auditService = auditService;
 
   app.use(
@@ -123,11 +177,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.use(createClerkSessionMiddleware(options.authVerifier));
 
   const guards = createAuthGuards({
+    tenantStore,
     db: sqliteDb,
     authVerifier: options.authVerifier,
   });
 
-  registerRoutes(app, { db: sqliteDb, auditService, guards, rateLimiters });
+  registerRoutes(app, {
+    tenantStore,
+    db: sqliteDb,
+    auditService,
+    guards,
+    rateLimiters,
+  });
 
   // Return structured 404 JSON for unmatched /api/* endpoints
   app.use("/api", (_req, res) => {
@@ -137,7 +198,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   });
 
-  // Handle malformed JSON bodies and unexpected API errors cleanly
+  // Handle malformed JSON bodies, DB unavailability, and unexpected API errors cleanly
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (
       err instanceof SyntaxError &&
@@ -150,6 +211,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       });
     }
     if (req.path.startsWith("/api")) {
+      if (err instanceof DatabaseUnavailableError || isDatabaseConnectionError(err)) {
+        console.error("[API] Database unreachable:", err);
+        return res.status(503).json({
+          error: "Database is temporarily unavailable. Please try again shortly.",
+          code: "DATABASE_UNREACHABLE",
+        });
+      }
       console.error("[API] Unhandled error:", err);
       return res.status(500).json({
         error: "Internal server error.",

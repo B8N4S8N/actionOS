@@ -1,7 +1,13 @@
 import crypto from "crypto";
 import type Database from "better-sqlite3";
 import { Router, type Request } from "express";
-import { CORE_WORKSPACE_MODULE_KEYS, ensureSystemRoles } from "../db/sqlite.js";
+import { isDatabaseConnectionError } from "../db/postgres.js";
+import { CORE_WORKSPACE_MODULE_KEYS } from "../db/sqlite.js";
+import {
+  createTenantStore,
+  TenantStoreDomainError,
+  type TenantStore,
+} from "../db/tenant-store.js";
 import { getVerifiedIdentity, type AuthGuards } from "../middleware/auth.js";
 import type { RateLimiters } from "../middleware/rate-limit.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
@@ -12,47 +18,38 @@ import {
   onboardingOrganizationSchema,
   type OnboardingOrganizationInput,
 } from "../validation/onboarding.js";
-import { hydrateUserTenantProfile } from "./auth.js";
 import {
   generateInvitationToken,
   INVITATION_TTL_DAYS,
   resolveRequestOrigin,
 } from "./invitations.js";
 
-function slugifyOrgName(name: string): string {
-  const base = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  return base || "organization";
-}
-
-function generateUniqueSlug(db: Database.Database, organizationName: string): string {
-  const base = slugifyOrgName(organizationName);
-  const existing = db
-    .prepare("SELECT id FROM Organizations WHERE slug = ?")
-    .get(base) as { id: string } | undefined;
-  if (!existing) return base;
-
-  const suffix = crypto.randomBytes(3).toString("hex");
-  return `${base}-${suffix}`;
+function resolveTenantStore(storeOrDb: TenantStore | Database.Database): TenantStore {
+  if (
+    typeof storeOrDb === "object" &&
+    storeOrDb !== null &&
+    "backend" in storeOrDb &&
+    typeof (storeOrDb as TenantStore).createOnboardedOrganization === "function"
+  ) {
+    return storeOrDb as TenantStore;
+  }
+  return createTenantStore({ sqliteDb: storeOrDb as Database.Database });
 }
 
 export function createOnboardingRouter(
-  db: Database.Database,
+  storeOrDb: TenantStore | Database.Database,
   auditService: AuditService,
   guards: AuthGuards,
   rateLimiters: RateLimiters,
   defaultEmailService: EmailService
 ): Router {
+  const tenantStore = resolveTenantStore(storeOrDb);
   const router = Router();
   const getEmailService = (req: Request): EmailService =>
     (req.app.locals.emailService as EmailService | undefined) ?? defaultEmailService;
 
   /**
-   * Self-serve Organization Setup Wizard submission (`DEC-15`).
+   * Self-serve Organization Setup Wizard submission (`DEC-15`, `INFRA-01`).
    * Authenticated via verified Clerk JWT (`requireAuthWithProfile`), does NOT require
    * an existing tenant. Creates an isolated organization with `free_full_access`,
    * first facility, full module entitlements, admin membership, and optional initial invites.
@@ -82,62 +79,40 @@ export function createOnboardingRouter(
           });
         }
 
-        const existingUser = db
-          .prepare(
-            "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ? OR LOWER(email) = ? LIMIT 1"
-          )
-          .get(clerkId, normalizedEmail) as
-          | {
-              id: string;
-              organization_id: string | null;
-              email: string;
-              firstName: string | null;
-              lastName: string | null;
-              status: string;
-            }
-          | undefined;
-
-        if (existingUser) {
-          const existingAccess = db
-            .prepare(
-              `
-              SELECT COUNT(*) as count
-              FROM User_Access ua
-              JOIN Roles r ON ua.role_id = r.id
-              JOIN Locations l ON ua.location_id = l.id
-              WHERE ua.user_id = ?
-            `
-            )
-            .get(existingUser.id) as { count: number };
-
-          if (existingUser.organization_id && existingAccess.count > 0) {
-            return res.status(409).json({
-              error:
-                "Your account already belongs to an organization. Use your workspace dashboard or sign in with a different account to create a separate organization.",
-              code: "ALREADY_HAS_ORGANIZATION",
-            });
-          }
+        const membershipCheck = await tenantStore.hasActiveOrganizationMembership(
+          clerkId,
+          normalizedEmail
+        );
+        if (membershipCheck.hasOrg) {
+          return res.status(409).json({
+            error:
+              "Your account already belongs to an organization. Use your workspace dashboard or sign in with a different account to create a separate organization.",
+            code: "ALREADY_HAS_ORGANIZATION",
+          });
         }
 
         const input = req.body as OnboardingOrganizationInput;
         const orgId = crypto.randomUUID();
-        const slug = generateUniqueSlug(db, input.organizationName);
         const facilityId = crypto.randomUUID();
-        const highlightedModules = new Set(
+        const highlightedModules = new Set<string>(
           input.selectedModules && input.selectedModules.length > 0
             ? input.selectedModules
             : CORE_WORKSPACE_MODULE_KEYS
         );
 
-        const settingsJson = JSON.stringify({
+        const settingsJson: Record<string, unknown> = {
           mission: input.mission ?? null,
           selectedModules: Array.from(highlightedModules),
-        });
+        };
 
         const deduplicatedInvites = new Map<string, { email: string; role: string }>();
         for (const inviteItem of input.initialInvites ?? []) {
           const inviteEmail = inviteItem.email.trim().toLowerCase();
-          if (inviteEmail && inviteEmail !== normalizedEmail && !deduplicatedInvites.has(inviteEmail)) {
+          if (
+            inviteEmail &&
+            inviteEmail !== normalizedEmail &&
+            !deduplicatedInvites.has(inviteEmail)
+          ) {
             deduplicatedInvites.set(inviteEmail, {
               email: inviteEmail,
               role: inviteItem.role,
@@ -145,194 +120,58 @@ export function createOnboardingRouter(
           }
         }
 
-        interface PreparedInvite {
-          id: string;
-          email: string;
-          role: string;
-          roleName: string;
-          rawToken: string;
-          expiresAt: string;
-          createdAt: string;
-        }
+        const initialInvitesWithTokens = Array.from(deduplicatedInvites.values()).map((item) => {
+          const { rawToken, tokenHash } = generateInvitationToken();
+          return {
+            inviteId: crypto.randomUUID(),
+            email: item.email,
+            role: item.role,
+            rawToken,
+            tokenHash,
+          };
+        });
 
-        const preparedInvites: PreparedInvite[] = [];
         const createdAt = new Date().toISOString();
         const expiresAt = new Date(
           Date.now() + INVITATION_TTL_DAYS * 24 * 60 * 60 * 1000
         ).toISOString();
 
-        const createdUser = db.transaction(() => {
-          ensureSystemRoles(db);
+        const created = await tenantStore.createOnboardedOrganization({
+          identity,
+          existingUser: membershipCheck.existingUser,
+          organizationId: orgId,
+          organizationName: input.organizationName.trim(),
+          organizationType: input.organizationType ?? null,
+          timezone: input.timezone || "America/Los_Angeles",
+          settingsJson,
+          highlightedModules,
+          facility: {
+            id: facilityId,
+            name: input.facility.name.trim(),
+            address: input.facility.address ?? null,
+            type: input.facility.type ?? "Shelter",
+          },
+          initialInvites: initialInvitesWithTokens,
+          createdAt,
+          expiresAt,
+        });
 
-          db.prepare(
-            `
-            INSERT INTO Organizations
-              (id, name, slug, status, plan_tier, subscription_status, organization_type, timezone, settings_json, created_by)
-            VALUES (?, ?, ?, 'active', 'free_full_access', 'active', ?, ?, ?, ?)
-          `
-          ).run(
-            orgId,
-            input.organizationName.trim(),
-            slug,
-            input.organizationType ?? null,
-            input.timezone || "America/Los_Angeles",
-            settingsJson,
-            clerkId
-          );
-
-          db.prepare(
-            `
-            INSERT INTO Locations (id, organization_id, name, address, type)
-            VALUES (?, ?, ?, ?, ?)
-          `
-          ).run(
-            facilityId,
-            orgId,
-            input.facility.name.trim(),
-            input.facility.address ?? null,
-            input.facility.type ?? "Shelter"
-          );
-
-          // Seed ALL core modules as enabled under free_full_access so future
-          // subscription tiers can gate features cleanly via Module_Entitlements.
-          const insertEntitlement = db.prepare(
-            `
-            INSERT INTO Module_Entitlements
-              (id, organization_id, module_key, enabled, config_json, granted_by)
-            VALUES (?, ?, ?, 1, ?, ?)
-          `
-          );
-          for (const moduleKey of CORE_WORKSPACE_MODULE_KEYS) {
-            insertEntitlement.run(
-              crypto.randomUUID(),
-              orgId,
-              moduleKey,
-              JSON.stringify({ highlightedInOnboarding: highlightedModules.has(moduleKey) }),
-              clerkId
-            );
-          }
-
-          if (existingUser && existingUser.id !== clerkId) {
-            const isLinkedToAnotherClerkUser =
-              existingUser.id.startsWith("user_") &&
-              !existingUser.id.includes("placeholder");
-            if (isLinkedToAnotherClerkUser) {
-              throw Object.assign(
-                new Error("This email is already linked to another identity."),
-                { statusCode: 409, code: "EMAIL_ALREADY_LINKED" }
-              );
-            }
-            db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(existingUser.id);
-            db.prepare("DELETE FROM Users WHERE id = ?").run(existingUser.id);
-          }
-
-          if (existingUser && existingUser.id === clerkId) {
-            // Clear any dangling role/location assignments before attaching canonical org_admin access
-            db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(clerkId);
-            db.prepare(
-              `
-              UPDATE Users
-              SET organization_id = ?,
-                  email = ?,
-                  firstName = COALESCE(?, firstName),
-                  lastName = COALESCE(?, lastName),
-                  status = 'Active'
-              WHERE id = ?
-            `
-            ).run(
-              orgId,
-              normalizedEmail,
-              identity.firstName ?? null,
-              identity.lastName ?? null,
-              clerkId
-            );
-          } else {
-            db.prepare(
-              "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, 'Active')"
-            ).run(
-              clerkId,
-              orgId,
-              normalizedEmail,
-              identity.firstName ?? null,
-              identity.lastName ?? null
-            );
-          }
-
-          const creatorAccessResult = db
-            .prepare(
-              "INSERT INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, 'org_admin', ?, ?)"
-            )
-            .run(clerkId, facilityId, orgId);
-          if (creatorAccessResult.changes !== 1) {
-            throw new Error("Failed to persist org_admin membership for organization creator.");
-          }
-
-          const insertInvite = db.prepare(
-            `
-            INSERT INTO Organization_Invitations
-              (id, organization_id, email, role, facility_ids, token_hash, invited_by, status, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-          `
-          );
-          const getRole = db.prepare("SELECT id, name FROM Roles WHERE id = ?");
-
-          for (const item of deduplicatedInvites.values()) {
-            const roleRow = getRole.get(item.role) as { id: string; name: string } | undefined;
-            if (!roleRow) continue;
-
-            const inviteId = crypto.randomUUID();
-            const { rawToken, tokenHash } = generateInvitationToken();
-            insertInvite.run(
-              inviteId,
-              orgId,
-              item.email,
-              roleRow.id,
-              JSON.stringify([facilityId]),
-              tokenHash,
-              clerkId,
-              expiresAt,
-              createdAt
-            );
-
-            preparedInvites.push({
-              id: inviteId,
-              email: item.email,
-              role: roleRow.id,
-              roleName: roleRow.name,
-              rawToken,
-              expiresAt,
-              createdAt,
-            });
-          }
-
-          return db
-            .prepare(
-              "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
-            )
-            .get(clerkId) as {
-            id: string;
-            organization_id: string;
-            email: string;
-            firstName: string | null;
-            lastName: string | null;
-            status: string;
-          };
-        })();
+        const { organizationId, facility, user: createdUser, preparedInvites } = created;
 
         const reqAudit = extractRequestAuditContext(req);
         await auditService.record({
-          actorId: clerkId,
-          organizationId: orgId,
-          facilityId,
+          actorId: createdUser.id,
+          organizationId,
+          facilityId: facility.id,
           resourceType: "organization",
-          resourceId: orgId,
+          resourceId: organizationId,
           action: "ORGANIZATION_ONBOARDED",
           ipAddress: reqAudit.ipAddress,
           userAgent: reqAudit.userAgent,
           metadata: {
             organizationName: input.organizationName.trim(),
             planTier: "free_full_access",
-            facilityId,
+            facilityId: facility.id,
             initialInviteCount: preparedInvites.length,
           },
         });
@@ -356,9 +195,9 @@ export function createOnboardingRouter(
           });
 
           await auditService.record({
-            actorId: clerkId,
-            organizationId: orgId,
-            facilityId,
+            actorId: createdUser.id,
+            organizationId,
+            facilityId: facility.id,
             resourceType: "organization_invitation",
             resourceId: invite.id,
             action: "INVITATION_CREATED",
@@ -387,7 +226,11 @@ export function createOnboardingRouter(
           });
         }
 
-        const { profile, access } = hydrateUserTenantProfile(db, createdUser, clerkId);
+        const { profile, access } = await tenantStore.hydrateUserProfile(
+          createdUser,
+          clerkId,
+          organizationId
+        );
         if (
           access.length === 0 ||
           !profile.roles.includes("org_admin") ||
@@ -401,15 +244,28 @@ export function createOnboardingRouter(
         res.status(201).json({
           ...profile,
           facility: {
-            id: facilityId,
-            organization_id: orgId,
-            name: input.facility.name.trim(),
-            address: input.facility.address ?? null,
-            type: input.facility.type ?? "Shelter",
+            id: facility.id,
+            organization_id: organizationId,
+            name: facility.name,
+            address: facility.address,
+            type: facility.type ?? "Shelter",
           },
           invitations: sentInvitations,
         });
       } catch (error: unknown) {
+        if (error instanceof TenantStoreDomainError) {
+          return res.status(error.statusCode).json({
+            error: error.message,
+            code: error.code,
+          });
+        }
+        if (isDatabaseConnectionError(error)) {
+          console.error("POST /api/onboarding/organization database unreachable:", error);
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         const coded = error as { statusCode?: number; code?: string; message?: string };
         if (coded?.statusCode && coded?.code) {
           return res.status(coded.statusCode).json({

@@ -1,7 +1,15 @@
 import type Database from "better-sqlite3";
 import { Router } from "express";
 import { getServerConfig } from "../config/env.js";
+import { isDatabaseConnectionError } from "../db/postgres.js";
 import { DEFAULT_ORG_ID } from "../db/sqlite.js";
+import {
+  createTenantStore,
+  TenantStoreDomainError,
+  type TenantHydratedUserProfile,
+  type TenantOrganizationSummary,
+  type TenantStore,
+} from "../db/tenant-store.js";
 import {
   deriveCapabilitiesForRoles,
   getAuthContext,
@@ -16,6 +24,9 @@ import { validate } from "../middleware/validate.js";
 import type { AuditService } from "../services/audit.js";
 import { authSyncBodySchema } from "../validation/schemas.js";
 
+export type OrganizationSummary = TenantOrganizationSummary;
+export type HydratedUserProfile = TenantHydratedUserProfile;
+
 interface DbUserRow {
   id: string;
   organization_id: string | null;
@@ -25,26 +36,16 @@ interface DbUserRow {
   status: string;
 }
 
-export interface OrganizationSummary {
-  id: string;
-  name: string;
-  slug: string;
-  plan_tier: string;
-  subscription_status: string;
-  organization_type: string | null;
-  timezone: string;
-}
-
-export interface HydratedUserProfile extends DbUserRow {
-  clerk_user_id: string;
-  organization_id: string;
-  needsOnboarding: false;
-  roles: string[];
-  capabilities: string[];
-  facilities: Array<{ id: string; name: string; type?: string | null; address?: string | null }>;
-  access: UserAccessRecord[];
-  organization: OrganizationSummary | null;
-  entitlements: string[];
+function resolveTenantStore(storeOrDb: TenantStore | Database.Database): TenantStore {
+  if (
+    typeof storeOrDb === "object" &&
+    storeOrDb !== null &&
+    "backend" in storeOrDb &&
+    typeof (storeOrDb as TenantStore).syncAuthenticatedUser === "function"
+  ) {
+    return storeOrDb as TenantStore;
+  }
+  return createTenantStore({ sqliteDb: storeOrDb as Database.Database });
 }
 
 export function hydrateUserTenantProfile(
@@ -134,16 +135,17 @@ export function hydrateUserTenantProfile(
 }
 
 export function createAuthRouter(
-  db: Database.Database,
+  storeOrDb: TenantStore | Database.Database,
   auditService: AuditService,
   guards: AuthGuards,
   rateLimiters: RateLimiters
 ): Router {
+  const tenantStore = resolveTenantStore(storeOrDb);
   const router = Router();
 
   /**
-   * Synchronizes the caller's verified Clerk session with local tenant/RBAC
-   * records (`SEC-01`, `SEC-02`). Never trusts `req.body.email` or `req.body.id`.
+   * Synchronizes the caller's verified Clerk session with tenant/RBAC
+   * records (`SEC-01`, `SEC-02`, `INFRA-01`). Never trusts `req.body.email` or `req.body.id`.
    */
   router.post(
     "/api/auth/sync",
@@ -163,164 +165,32 @@ export function createAuthRouter(
           });
         }
 
-        const firstName = identity.firstName ?? null;
-        const lastName = identity.lastName ?? null;
-
         const bootstrapAdmins = getServerConfig().bootstrapAdminEmails;
         // Bootstrap admin provisioning strictly requires a verified Clerk email (DEC-12, SEC-02)
         const isBootstrapAdmin =
           identity.emailVerified && bootstrapAdmins.includes(normalizedEmail);
 
-        let user = db
-          .prepare(
-            "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
-          )
-          .get(clerkId) as DbUserRow | undefined;
+        const syncResult = await tenantStore.syncAuthenticatedUser({
+          identity,
+          isBootstrapAdmin,
+        });
 
-        if (!user && identity.emailVerified) {
-          user = db
-            .prepare(
-              "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE LOWER(email) = ?"
-            )
-            .get(normalizedEmail) as DbUserRow | undefined;
-        }
-
-        let bootstrapped = false;
-
-        if (!user) {
-          if (isBootstrapAdmin) {
-            const defaultLoc = db
-              .prepare("SELECT id, organization_id FROM Locations WHERE organization_id = ? LIMIT 1")
-              .get(DEFAULT_ORG_ID) as { id: string; organization_id: string } | undefined;
-            const targetOrgId = defaultLoc?.organization_id ?? DEFAULT_ORG_ID;
-            const targetLocId = defaultLoc?.id ?? "loc1";
-
-            db.transaction(() => {
-              db.prepare(
-                "INSERT OR IGNORE INTO Organizations (id, name, slug, status) VALUES (?, ?, ?, ?)"
-              ).run(targetOrgId, "Default Organization", "default", "active");
-              db.prepare(
-                "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
-              ).run(clerkId, targetOrgId, normalizedEmail, firstName, lastName, "Active");
-              db.prepare(
-                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-              ).run(clerkId, "admin", targetLocId, targetOrgId);
-            })();
-
-            user = {
-              id: clerkId,
-              organization_id: targetOrgId,
-              email: normalizedEmail,
-              firstName,
-              lastName,
-              status: "Active",
-            };
-            bootstrapped = true;
-          } else {
-            return res.status(403).json({
-              error:
-                "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
-              code: "ACCESS_NOT_PROVISIONED",
-              needsOnboarding: true,
-            });
-          }
-        } else {
-          if (user.status === "Disabled") {
-            return res.status(403).json({
-              error: "This account has been disabled. Please contact your administrator.",
-              code: "ACCOUNT_DISABLED",
-            });
-          }
-
-          // Re-link pre-provisioned / placeholder user records to verified Clerk ID on first login
-          if (user.id !== clerkId) {
-            const isAlreadyLinkedToOtherClerkUser =
-              user.id.startsWith("user_") && !user.id.includes("placeholder");
-            if (isAlreadyLinkedToOtherClerkUser || !identity.emailVerified) {
-              return res.status(403).json({
-                error:
-                  "This email is already linked to another identity. Please contact an administrator.",
-                code: "ACCESS_NOT_PROVISIONED",
-              });
-            }
-
-            const orgId = user.organization_id ?? DEFAULT_ORG_ID;
-            const migrateUserId = db.transaction(() => {
-              const existingAccess = db
-                .prepare(
-                  "SELECT role_id, location_id, organization_id FROM User_Access WHERE user_id = ?"
-                )
-                .all(user!.id) as Array<{
-                role_id: string;
-                location_id: string;
-                organization_id: string | null;
-              }>;
-
-              db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(user!.id);
-              db.prepare("DELETE FROM Users WHERE id = ?").run(user!.id);
-              db.prepare(
-                "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
-              ).run(
-                clerkId,
-                orgId,
-                normalizedEmail,
-                firstName ?? user!.firstName,
-                lastName ?? user!.lastName,
-                "Active"
-              );
-
-              const insertAccess = db.prepare(
-                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-              );
-              if (existingAccess.length > 0) {
-                for (const row of existingAccess) {
-                  insertAccess.run(clerkId, row.role_id, row.location_id, row.organization_id ?? orgId);
-                }
-              } else if (isBootstrapAdmin) {
-                insertAccess.run(clerkId, "admin", "loc1", orgId);
-              }
-            });
-            migrateUserId();
-
-            user = {
-              ...user,
-              id: clerkId,
-              organization_id: orgId,
-              email: normalizedEmail,
-              firstName: firstName ?? user.firstName,
-              lastName: lastName ?? user.lastName,
-              status: "Active",
-            };
-          }
-
-          if (isBootstrapAdmin) {
-            const hasAdmin = db
-              .prepare(
-                "SELECT COUNT(*) as count FROM User_Access WHERE user_id = ? AND role_id IN ('admin', 'org_admin', 'super_admin')"
-              )
-              .get(user.id) as { count: number };
-            if (hasAdmin.count === 0) {
-              const orgId = user.organization_id ?? DEFAULT_ORG_ID;
-              const defaultLoc = db
-                .prepare("SELECT id FROM Locations WHERE organization_id = ? LIMIT 1")
-                .get(orgId) as { id: string } | undefined;
-              db.prepare(
-                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-              ).run(user.id, "admin", defaultLoc?.id ?? "loc1", orgId);
-            }
-          }
-        }
-
-        const { profile, access } = hydrateUserTenantProfile(db, user, clerkId);
-
-        if (access.length === 0 && !isBootstrapAdmin) {
+        if (syncResult.status === "disabled") {
           return res.status(403).json({
-            error:
-              "Your account has no active workspace role assignments. Please contact an administrator.",
-            code: "ACCESS_NOT_PROVISIONED",
-            needsOnboarding: true,
+            error: syncResult.error,
+            code: "ACCOUNT_DISABLED",
           });
         }
+
+        if (syncResult.status === "not_provisioned") {
+          return res.status(403).json({
+            error: syncResult.error,
+            code: "ACCESS_NOT_PROVISIONED",
+            ...(syncResult.needsOnboarding ? { needsOnboarding: true } : {}),
+          });
+        }
+
+        const { profile, bootstrapped, user } = syncResult;
 
         const reqAudit = extractRequestAuditContext(req);
         await auditService.record({
@@ -337,6 +207,19 @@ export function createAuthRouter(
 
         res.json(profile);
       } catch (error: unknown) {
+        if (error instanceof TenantStoreDomainError) {
+          return res.status(error.statusCode).json({
+            error: error.message,
+            code: error.code,
+          });
+        }
+        if (isDatabaseConnectionError(error)) {
+          console.error("[Sync] Database unreachable:", error);
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("[Sync] Critical error:", error);
         res.status(500).json({
           error: "Internal server error during synchronization",

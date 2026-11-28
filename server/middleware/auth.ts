@@ -8,6 +8,7 @@ import type Database from "better-sqlite3";
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { getServerConfig } from "../config/env.js";
 import {
+  isDatabaseConnectionError,
   isValidUuid,
   withTenantContext,
   type PostgresDb,
@@ -15,6 +16,11 @@ import {
   type TenantTransactionLike,
 } from "../db/postgres.js";
 import { DEFAULT_ORG_ID } from "../db/sqlite.js";
+import {
+  createTenantStore,
+  isUserDisabled,
+  type TenantStore,
+} from "../db/tenant-store.js";
 
 export type Capability =
   | "org:manage"
@@ -164,8 +170,22 @@ export interface AuthenticatedContext {
 }
 
 export interface AuthMiddlewareDeps {
-  db: Database.Database;
+  db?: Database.Database | null;
+  tenantStore?: TenantStore;
   authVerifier?: AuthVerifier;
+}
+
+function isTenantStore(value: Database.Database | TenantStore): value is TenantStore {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "backend" in value &&
+    typeof (value as TenantStore).findUserByIdentity === "function"
+  );
+}
+
+function resolveTenantStoreArg(storeOrDb: Database.Database | TenantStore): TenantStore {
+  return isTenantStore(storeOrDb) ? storeOrDb : createTenantStore({ sqliteDb: storeOrDb });
 }
 
 export function deriveCapabilitiesForRoles(roles: string[]): Capability[] {
@@ -379,7 +399,7 @@ export function createRequireAuth(
   };
 }
 
-interface DbUserRow {
+export interface DbUserRow {
   id: string;
   organization_id: string | null;
   email: string;
@@ -412,138 +432,136 @@ function extractRequestedOrgId(req: Request): string | null {
  * capabilities, and facility scope (`SEC-03`). Rejects unprovisioned, disabled,
  * or cross-tenant organization requests.
  */
-export function createRequireTenant(db: Database.Database): RequestHandler {
-  return (req: Request, res: Response, next: NextFunction) => {
-    const identity = res.locals.verifiedIdentity as VerifiedClerkIdentity | undefined;
-    if (!identity || !identity.clerkUserId) {
-      return res.status(401).json({
-        error: "Authentication required.",
-        code: "UNAUTHENTICATED",
-      });
-    }
+export function createRequireTenant(
+  storeOrDb: Database.Database | TenantStore
+): RequestHandler {
+  const tenantStore = resolveTenantStoreArg(storeOrDb);
 
-    const normalizedClerkId = identity.clerkUserId.trim();
-    if (!normalizedClerkId) {
-      return res.status(401).json({
-        error: "Authentication required.",
-        code: "UNAUTHENTICATED",
-      });
-    }
-
-    let user = db
-      .prepare("SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?")
-      .get(normalizedClerkId) as DbUserRow | undefined;
-
-    if (!user && identity.email && identity.emailVerified) {
-      user = db
-        .prepare(
-          "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE LOWER(email) = ?"
-        )
-        .get(identity.email.trim().toLowerCase()) as DbUserRow | undefined;
-    }
-
-    if (!user) {
-      return res.status(403).json({
-        error:
-          "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
-        code: "ACCESS_NOT_PROVISIONED",
-        needsOnboarding: true,
-      });
-    }
-
-    if (user.status === "Disabled") {
-      return res.status(403).json({
-        error: "This account has been disabled. Please contact your administrator.",
-        code: "ACCOUNT_DISABLED",
-      });
-    }
-
-    const allAccess = db
-      .prepare(
-        `
-        SELECT
-          ua.role_id,
-          r.name as role_name,
-          ua.location_id,
-          l.name as location_name,
-          COALESCE(l.organization_id, ua.organization_id, ?) as organization_id
-        FROM User_Access ua
-        JOIN Roles r ON ua.role_id = r.id
-        JOIN Locations l ON ua.location_id = l.id
-        WHERE ua.user_id = ?
-      `
-      )
-      .all(user.organization_id ?? DEFAULT_ORG_ID, user.id) as UserAccessRecord[];
-
-    if (allAccess.length === 0) {
-      return res.status(403).json({
-        error:
-          "Your account has no active workspace role assignments. Please contact an administrator.",
-        code: "ACCESS_NOT_PROVISIONED",
-        needsOnboarding: true,
-      });
-    }
-
-    const memberOrgIds = new Set<string>();
-    if (user.organization_id) {
-      memberOrgIds.add(user.organization_id);
-    }
-    for (const row of allAccess) {
-      if (row.organization_id) {
-        memberOrgIds.add(row.organization_id);
-      }
-    }
-
-    const requestedOrgId = extractRequestedOrgId(req);
-    let activeOrgId: string;
-
-    if (requestedOrgId) {
-      if (!memberOrgIds.has(requestedOrgId)) {
-        return res.status(403).json({
-          error: "Access denied for the requested organization.",
-          code: "FORBIDDEN_TENANT",
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const identity = res.locals.verifiedIdentity as VerifiedClerkIdentity | undefined;
+      if (!identity || !identity.clerkUserId) {
+        return res.status(401).json({
+          error: "Authentication required.",
+          code: "UNAUTHENTICATED",
         });
       }
-      activeOrgId = requestedOrgId;
-    } else {
-      activeOrgId =
-        allAccess[0]?.organization_id ?? user.organization_id ?? DEFAULT_ORG_ID;
+
+      const normalizedClerkId = identity.clerkUserId.trim();
+      if (!normalizedClerkId) {
+        return res.status(401).json({
+          error: "Authentication required.",
+          code: "UNAUTHENTICATED",
+        });
+      }
+
+      const user = await tenantStore.findUserByIdentity(
+        normalizedClerkId,
+        identity.email && identity.emailVerified ? identity.email : null
+      );
+
+      if (!user) {
+        return res.status(403).json({
+          error:
+            "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
+          code: "ACCESS_NOT_PROVISIONED",
+          needsOnboarding: true,
+        });
+      }
+
+      if (isUserDisabled(user.status)) {
+        return res.status(403).json({
+          error: "This account has been disabled. Please contact your administrator.",
+          code: "ACCOUNT_DISABLED",
+        });
+      }
+
+      const allAccess = await tenantStore.listUserAccess(
+        user.id,
+        user.organizationId ?? DEFAULT_ORG_ID
+      );
+
+      if (allAccess.length === 0) {
+        return res.status(403).json({
+          error:
+            "Your account has no active workspace role assignments. Please contact an administrator.",
+          code: "ACCESS_NOT_PROVISIONED",
+          needsOnboarding: true,
+        });
+      }
+
+      const memberOrgIds = new Set<string>();
+      if (user.organizationId) {
+        memberOrgIds.add(user.organizationId);
+      }
+      for (const row of allAccess) {
+        if (row.organization_id) {
+          memberOrgIds.add(row.organization_id);
+        }
+      }
+
+      const requestedOrgId = extractRequestedOrgId(req);
+      let activeOrgId: string;
+
+      if (requestedOrgId) {
+        if (!memberOrgIds.has(requestedOrgId)) {
+          return res.status(403).json({
+            error: "Access denied for the requested organization.",
+            code: "FORBIDDEN_TENANT",
+          });
+        }
+        activeOrgId = requestedOrgId;
+      } else {
+        activeOrgId =
+          allAccess[0]?.organization_id ?? user.organizationId ?? DEFAULT_ORG_ID;
+      }
+
+      const orgAccess = allAccess.filter((row) => row.organization_id === activeOrgId);
+      const roles = Array.from(new Set(orgAccess.map((a) => a.role_id)));
+      const isOrgWide = roles.some((roleId) => ORG_WIDE_ROLES.has(roleId));
+
+      let facilityIds: string[];
+      if (isOrgWide) {
+        const orgLocations = await tenantStore.listOrgFacilities(activeOrgId);
+        facilityIds = orgLocations.map((l) => l.id);
+      } else {
+        facilityIds = Array.from(new Set(orgAccess.map((a) => a.location_id)));
+      }
+
+      const capabilities = deriveCapabilitiesForRoles(roles);
+
+      const authContext: AuthenticatedContext = {
+        actorId: user.id,
+        userId: user.id,
+        clerkUserId: identity.clerkUserId,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        organizationId: activeOrgId,
+        facilityId: orgAccess[0]?.location_id ?? facilityIds[0] ?? null,
+        facilityIds,
+        roles,
+        capabilities,
+        isOrgWide,
+        access: orgAccess,
+      };
+
+      res.locals.authContext = authContext;
+      return next();
+    } catch (error) {
+      if (isDatabaseConnectionError(error)) {
+        console.error("[Auth] Database unreachable during tenant resolution:", error);
+        return res.status(503).json({
+          error: "Database is temporarily unavailable. Please try again shortly.",
+          code: "DATABASE_UNREACHABLE",
+        });
+      }
+      console.error("[Auth] Unexpected tenant resolution error:", error);
+      return res.status(500).json({
+        error: "Failed to resolve tenant authorization context.",
+        code: "TENANT_RESOLUTION_ERROR",
+      });
     }
-
-    const orgAccess = allAccess.filter((row) => row.organization_id === activeOrgId);
-    const roles = Array.from(new Set(orgAccess.map((a) => a.role_id)));
-    const isOrgWide = roles.some((roleId) => ORG_WIDE_ROLES.has(roleId));
-
-    let facilityIds: string[];
-    if (isOrgWide) {
-      const orgLocations = db
-        .prepare("SELECT id FROM Locations WHERE organization_id = ?")
-        .all(activeOrgId) as Array<{ id: string }>;
-      facilityIds = orgLocations.map((l) => l.id);
-    } else {
-      facilityIds = Array.from(new Set(orgAccess.map((a) => a.location_id)));
-    }
-
-    const capabilities = deriveCapabilitiesForRoles(roles);
-
-    const authContext: AuthenticatedContext = {
-      actorId: user.id,
-      userId: user.id,
-      clerkUserId: identity.clerkUserId,
-      email: user.email,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      organizationId: activeOrgId,
-      facilityId: orgAccess[0]?.location_id ?? facilityIds[0] ?? null,
-      facilityIds,
-      roles,
-      capabilities,
-      isOrgWide,
-      access: orgAccess,
-    };
-
-    res.locals.authContext = authContext;
-    return next();
   };
 }
 
@@ -643,55 +661,116 @@ export function verifyFacilityAccess(
   return { ok: true, facilityId: location.id };
 }
 
+export async function verifyFacilityAccessWithStore(
+  tenantStore: TenantStore,
+  authContext: AuthenticatedContext,
+  facilityId: string | null | undefined
+): Promise<FacilityAccessCheckResult> {
+  if (!facilityId) {
+    return { ok: true, facilityId: null };
+  }
+
+  const info = await tenantStore.getFacilityAccessInfo(facilityId, authContext.organizationId);
+
+  if (!info.exists) {
+    if (!authContext.isOrgWide) {
+      return {
+        ok: false,
+        status: 403,
+        code: "FORBIDDEN_FACILITY",
+        error: "Access denied for the requested facility.",
+      };
+    }
+    return {
+      ok: false,
+      status: 404,
+      code: "FACILITY_NOT_FOUND",
+      error: "Requested facility was not found.",
+    };
+  }
+
+  if (!info.inOrganization || !info.facility) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_TENANT",
+      error: "Access denied: facility belongs to a different organization.",
+    };
+  }
+
+  if (!authContext.isOrgWide && !authContext.facilityIds.includes(info.facility.id)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_FACILITY",
+      error: "Access denied: you are not assigned to this facility.",
+    };
+  }
+
+  return { ok: true, facilityId: info.facility.id };
+}
+
 /**
  * Reusable facility-scoping middleware (`SEC-03`).
  */
 export function createRequireFacilityAccess(
-  db: Database.Database,
+  storeOrDb: Database.Database | TenantStore,
   options: FacilityAccessOptions
 ): RequestHandler {
-  return (req: Request, res: Response, next: NextFunction) => {
-    const authContext = res.locals.authContext as AuthenticatedContext | undefined;
-    if (!authContext) {
-      return res.status(401).json({
-        error: "Authentication required.",
-        code: "UNAUTHENTICATED",
-      });
-    }
+  const tenantStore = resolveTenantStoreArg(storeOrDb);
 
-    let rawFacilityId: unknown;
-    if (options.paramField) {
-      rawFacilityId = req.params[options.paramField];
-    } else if (options.queryField) {
-      rawFacilityId = req.query[options.queryField];
-    } else if (options.bodyField && req.body && typeof req.body === "object") {
-      rawFacilityId = (req.body as Record<string, unknown>)[options.bodyField];
-    }
-
-    const facilityId =
-      typeof rawFacilityId === "string" && rawFacilityId.trim().length > 0
-        ? rawFacilityId.trim()
-        : null;
-
-    if (!facilityId) {
-      if (options.required) {
-        return res.status(400).json({
-          error: "A valid facility identifier is required.",
-          code: "VALIDATION_ERROR",
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authContext = res.locals.authContext as AuthenticatedContext | undefined;
+      if (!authContext) {
+        return res.status(401).json({
+          error: "Authentication required.",
+          code: "UNAUTHENTICATED",
         });
       }
+
+      let rawFacilityId: unknown;
+      if (options.paramField) {
+        rawFacilityId = req.params[options.paramField];
+      } else if (options.queryField) {
+        rawFacilityId = req.query[options.queryField];
+      } else if (options.bodyField && req.body && typeof req.body === "object") {
+        rawFacilityId = (req.body as Record<string, unknown>)[options.bodyField];
+      }
+
+      const facilityId =
+        typeof rawFacilityId === "string" && rawFacilityId.trim().length > 0
+          ? rawFacilityId.trim()
+          : null;
+
+      if (!facilityId) {
+        if (options.required) {
+          return res.status(400).json({
+            error: "A valid facility identifier is required.",
+            code: "VALIDATION_ERROR",
+          });
+        }
+        return next();
+      }
+
+      const check = await verifyFacilityAccessWithStore(tenantStore, authContext, facilityId);
+      if (!check.ok) {
+        return res.status(check.status ?? 403).json({
+          error: check.error,
+          code: check.code,
+        });
+      }
+
       return next();
+    } catch (error) {
+      if (isDatabaseConnectionError(error)) {
+        return res.status(503).json({
+          error: "Database is temporarily unavailable. Please try again shortly.",
+          code: "DATABASE_UNREACHABLE",
+        });
+      }
+      return next(error);
     }
-
-    const check = verifyFacilityAccess(db, authContext, facilityId);
-    if (!check.ok) {
-      return res.status(check.status).json({
-        error: check.error,
-        code: check.code,
-      });
-    }
-
-    return next();
   };
 }
 
@@ -743,11 +822,17 @@ export interface AuthGuards {
 }
 
 export function createAuthGuards(deps: AuthMiddlewareDeps): AuthGuards {
+  const tenantStore =
+    deps.tenantStore ?? (deps.db ? createTenantStore({ sqliteDb: deps.db }) : null);
+  if (!tenantStore) {
+    throw new Error("createAuthGuards requires either tenantStore or db.");
+  }
+
   return {
     requireAuth: createRequireAuth(deps.authVerifier, { fetchProfile: false }),
     requireAuthWithProfile: createRequireAuth(deps.authVerifier, { fetchProfile: true }),
-    requireTenant: createRequireTenant(deps.db),
+    requireTenant: createRequireTenant(tenantStore),
     requireCapability,
-    requireFacilityAccess: (options) => createRequireFacilityAccess(deps.db, options),
+    requireFacilityAccess: (options) => createRequireFacilityAccess(tenantStore, options),
   };
 }

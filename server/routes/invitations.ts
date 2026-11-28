@@ -1,6 +1,12 @@
 import crypto from "crypto";
 import type Database from "better-sqlite3";
 import { Router, type Request } from "express";
+import { isDatabaseConnectionError } from "../db/postgres.js";
+import {
+  createTenantStore,
+  TenantStoreDomainError,
+  type TenantStore,
+} from "../db/tenant-store.js";
 import {
   getAuthContext,
   getVerifiedIdentity,
@@ -17,9 +23,20 @@ import {
   invitationIdParamSchema,
   inviteTokenParamSchema,
 } from "../validation/onboarding.js";
-import { hydrateUserTenantProfile } from "./auth.js";
 
 export const INVITATION_TTL_DAYS = 7;
+
+function resolveTenantStore(storeOrDb: TenantStore | Database.Database): TenantStore {
+  if (
+    typeof storeOrDb === "object" &&
+    storeOrDb !== null &&
+    "backend" in storeOrDb &&
+    typeof (storeOrDb as TenantStore).getInvitationByTokenHash === "function"
+  ) {
+    return storeOrDb as TenantStore;
+  }
+  return createTenantStore({ sqliteDb: storeOrDb as Database.Database });
+}
 
 export function generateInvitationToken(): { rawToken: string; tokenHash: string } {
   const rawToken = crypto.randomBytes(32).toString("base64url");
@@ -72,45 +89,19 @@ export function resolveRequestOrigin(req: Request): string | null {
   return `${protocol}://${host}`;
 }
 
-interface InvitationDbRow {
-  id: string;
-  organization_id: string;
-  email: string;
-  role: string;
-  role_name?: string | null;
-  facility_ids: string;
-  invited_by: string | null;
-  status: "pending" | "accepted" | "revoked" | "expired";
-  expires_at: string;
-  accepted_at: string | null;
-  created_at: string;
-  organization_name?: string | null;
-}
-
-function parseFacilityIds(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-      : [];
-  } catch {
-    return [];
-  }
-}
-
 function isExpiredTimestamp(expiresAt: string): boolean {
   const ts = Date.parse(expiresAt);
   return Number.isNaN(ts) || ts <= Date.now();
 }
 
 export function createInvitationsRouter(
-  db: Database.Database,
+  storeOrDb: TenantStore | Database.Database,
   auditService: AuditService,
   guards: AuthGuards,
   rateLimiters: RateLimiters,
   defaultEmailService: EmailService
 ): Router {
+  const tenantStore = resolveTenantStore(storeOrDb);
   const router = Router();
   const getEmailService = (req: Request): EmailService =>
     (req.app.locals.emailService as EmailService | undefined) ?? defaultEmailService;
@@ -123,34 +114,12 @@ export function createInvitationsRouter(
     "/api/invitations/preview/:token",
     rateLimiters.authRateLimiter,
     validate({ params: inviteTokenParamSchema }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const token = String(req.params.token).trim();
         const tokenHash = hashInvitationToken(token);
 
-        const row = db
-          .prepare(
-            `
-            SELECT
-              oi.id,
-              oi.organization_id,
-              oi.email,
-              oi.role,
-              oi.facility_ids,
-              oi.invited_by,
-              oi.status,
-              oi.expires_at,
-              oi.accepted_at,
-              oi.created_at,
-              o.name as organization_name,
-              r.name as role_name
-            FROM Organization_Invitations oi
-            JOIN Organizations o ON oi.organization_id = o.id
-            LEFT JOIN Roles r ON oi.role = r.id
-            WHERE oi.token_hash = ?
-          `
-          )
-          .get(tokenHash) as InvitationDbRow | undefined;
+        const row = await tenantStore.getInvitationByTokenHash(tokenHash);
 
         if (!row) {
           return res.status(404).json({
@@ -161,9 +130,7 @@ export function createInvitationsRouter(
 
         let effectiveStatus = row.status;
         if (effectiveStatus === "pending" && isExpiredTimestamp(row.expires_at)) {
-          db.prepare(
-            "UPDATE Organization_Invitations SET status = 'expired' WHERE id = ? AND status = 'pending'"
-          ).run(row.id);
+          await tenantStore.expireInvitationIfPending(row.id, row.organization_id);
           effectiveStatus = "expired";
         }
 
@@ -176,6 +143,12 @@ export function createInvitationsRouter(
           status: effectiveStatus,
         });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("GET /api/invitations/preview/:token error:", error);
         res.status(500).json({
           error: "Failed to load invitation details.",
@@ -218,29 +191,7 @@ export function createInvitationsRouter(
         const token = String(req.body.token).trim();
         const tokenHash = hashInvitationToken(token);
 
-        const invite = db
-          .prepare(
-            `
-            SELECT
-              oi.id,
-              oi.organization_id,
-              oi.email,
-              oi.role,
-              oi.facility_ids,
-              oi.invited_by,
-              oi.status,
-              oi.expires_at,
-              oi.accepted_at,
-              oi.created_at,
-              o.name as organization_name,
-              r.name as role_name
-            FROM Organization_Invitations oi
-            JOIN Organizations o ON oi.organization_id = o.id
-            LEFT JOIN Roles r ON oi.role = r.id
-            WHERE oi.token_hash = ?
-          `
-          )
-          .get(tokenHash) as InvitationDbRow | undefined;
+        const invite = await tenantStore.getInvitationByTokenHash(tokenHash);
 
         if (!invite) {
           return res.status(404).json({
@@ -265,9 +216,7 @@ export function createInvitationsRouter(
 
         if (invite.status === "expired" || isExpiredTimestamp(invite.expires_at)) {
           if (invite.status === "pending") {
-            db.prepare(
-              "UPDATE Organization_Invitations SET status = 'expired' WHERE id = ? AND status = 'pending'"
-            ).run(invite.id);
+            await tenantStore.expireInvitationIfPending(invite.id, invite.organization_id);
           }
           return res.status(410).json({
             error: "This invitation has expired. Please ask an administrator for a new invite.",
@@ -286,30 +235,17 @@ export function createInvitationsRouter(
           });
         }
 
-        const existingById = db
-          .prepare(
-            "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
-          )
-          .get(clerkId) as
-          | {
-              id: string;
-              organization_id: string | null;
-              email: string;
-              firstName: string | null;
-              lastName: string | null;
-              status: string;
-            }
-          | undefined;
-
+        const existingById = await tenantStore.findUserByIdentity(clerkId, null);
         if (
           existingById &&
-          existingById.organization_id &&
-          existingById.organization_id !== invite.organization_id
+          existingById.organizationId &&
+          existingById.organizationId !== invite.organization_id
         ) {
-          const otherOrgAccess = db
-            .prepare("SELECT COUNT(*) as count FROM User_Access WHERE user_id = ?")
-            .get(existingById.id) as { count: number };
-          if (otherOrgAccess.count > 0) {
+          const otherOrgAccess = await tenantStore.listUserAccess(
+            existingById.id,
+            existingById.organizationId
+          );
+          if (otherOrgAccess.length > 0) {
             return res.status(409).json({
               error:
                 "This account already belongs to another organization. Sign out and use a separate account to accept this invitation.",
@@ -318,12 +254,10 @@ export function createInvitationsRouter(
           }
         }
 
-        const orgLocations = db
-          .prepare("SELECT id FROM Locations WHERE organization_id = ? ORDER BY id ASC")
-          .all(invite.organization_id) as Array<{ id: string }>;
+        const orgLocations = await tenantStore.listOrgFacilities(invite.organization_id);
         const validOrgLocationSet = new Set(orgLocations.map((loc) => loc.id));
 
-        const requestedFacilityIds = parseFacilityIds(invite.facility_ids).filter((id) =>
+        const requestedFacilityIds = invite.facility_ids.filter((id) =>
           validOrgLocationSet.has(id)
         );
         const targetFacilityIds =
@@ -340,104 +274,20 @@ export function createInvitationsRouter(
           });
         }
 
-        const acceptedUser = db.transaction(() => {
-          const updateResult = db
-            .prepare(
-              "UPDATE Organization_Invitations SET status = 'accepted', accepted_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'"
-            )
-            .run(invite.id);
+        const { user: acceptedUser } = await tenantStore.acceptInvitation({
+          invite,
+          identity,
+          targetFacilityIds,
+        });
 
-          if (updateResult.changes !== 1) {
-            throw Object.assign(new Error("Invitation is no longer pending."), {
-              statusCode: 409,
-              code: "INVITE_ALREADY_ACCEPTED",
-            });
-          }
-
-          const existingByEmail = db
-            .prepare(
-              "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE LOWER(email) = ?"
-            )
-            .get(normalizedEmail) as
-            | {
-                id: string;
-                organization_id: string | null;
-                email: string;
-                firstName: string | null;
-                lastName: string | null;
-                status: string;
-              }
-            | undefined;
-
-          if (existingByEmail && existingByEmail.id !== clerkId) {
-            const isLinkedToAnotherClerkUser =
-              existingByEmail.id.startsWith("user_") &&
-              !existingByEmail.id.includes("placeholder");
-            if (isLinkedToAnotherClerkUser) {
-              throw Object.assign(
-                new Error("This email is already linked to another identity."),
-                { statusCode: 409, code: "EMAIL_ALREADY_LINKED" }
-              );
-            }
-            db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(existingByEmail.id);
-            db.prepare("DELETE FROM Users WHERE id = ?").run(existingByEmail.id);
-          }
-
-          if (existingById) {
-            db.prepare(
-              `
-              UPDATE Users
-              SET organization_id = ?,
-                  email = ?,
-                  firstName = COALESCE(?, firstName),
-                  lastName = COALESCE(?, lastName),
-                  status = 'Active'
-              WHERE id = ?
-            `
-            ).run(
-              invite.organization_id,
-              normalizedEmail,
-              identity.firstName ?? null,
-              identity.lastName ?? null,
-              clerkId
-            );
-          } else {
-            db.prepare(
-              "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, 'Active')"
-            ).run(
-              clerkId,
-              invite.organization_id,
-              normalizedEmail,
-              identity.firstName ?? null,
-              identity.lastName ?? null
-            );
-          }
-
-          const insertAccess = db.prepare(
-            "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-          );
-          for (const facilityId of targetFacilityIds) {
-            insertAccess.run(clerkId, invite.role, facilityId, invite.organization_id);
-          }
-
-          return db
-            .prepare(
-              "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
-            )
-            .get(clerkId) as {
-            id: string;
-            organization_id: string;
-            email: string;
-            firstName: string | null;
-            lastName: string | null;
-            status: string;
-          };
-        })();
-
-        const { profile } = hydrateUserTenantProfile(db, acceptedUser, clerkId);
+        const { profile } = await tenantStore.hydrateUserProfile(
+          acceptedUser,
+          clerkId,
+          invite.organization_id
+        );
         const reqAudit = extractRequestAuditContext(req);
         await auditService.record({
-          actorId: clerkId,
+          actorId: acceptedUser.id,
           organizationId: invite.organization_id,
           facilityId: targetFacilityIds[0] ?? null,
           resourceType: "organization_invitation",
@@ -457,6 +307,18 @@ export function createInvitationsRouter(
           acceptedInvitationId: invite.id,
         });
       } catch (error: unknown) {
+        if (error instanceof TenantStoreDomainError) {
+          return res.status(error.statusCode).json({
+            error: error.message,
+            code: error.code,
+          });
+        }
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         const coded = error as { statusCode?: number; code?: string; message?: string };
         if (coded?.statusCode && coded?.code) {
           return res.status(coded.statusCode).json({
@@ -482,38 +344,11 @@ export function createInvitationsRouter(
     guards.requireAuth,
     guards.requireTenant,
     guards.requireCapability("users:write"),
-    (req, res) => {
+    async (req, res) => {
       try {
         const authContext = getAuthContext(res);
         const nowIso = new Date().toISOString();
-
-        db.prepare(
-          "UPDATE Organization_Invitations SET status = 'expired' WHERE organization_id = ? AND status = 'pending' AND expires_at <= ?"
-        ).run(authContext.organizationId, nowIso);
-
-        const rows = db
-          .prepare(
-            `
-            SELECT
-              oi.id,
-              oi.organization_id,
-              oi.email,
-              oi.role,
-              r.name as role_name,
-              oi.facility_ids,
-              oi.invited_by,
-              oi.status,
-              oi.expires_at,
-              oi.accepted_at,
-              oi.created_at
-            FROM Organization_Invitations oi
-            LEFT JOIN Roles r ON oi.role = r.id
-            WHERE oi.organization_id = ?
-            ORDER BY oi.created_at DESC
-          `
-          )
-          .all(authContext.organizationId) as InvitationDbRow[];
-
+        const rows = await tenantStore.listOrgInvitations(authContext.organizationId, nowIso);
         const emailService = getEmailService(req);
 
         res.json({
@@ -523,7 +358,7 @@ export function createInvitationsRouter(
             email: row.email,
             role: row.role,
             role_name: row.role_name ?? row.role,
-            facility_ids: parseFacilityIds(row.facility_ids),
+            facility_ids: row.facility_ids,
             invited_by: row.invited_by,
             status: row.status,
             expires_at: row.expires_at,
@@ -533,6 +368,12 @@ export function createInvitationsRouter(
           emailProvider: emailService.getProviderStatus(),
         });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("GET /api/invitations error:", error);
         res.status(500).json({
           error: "Failed to list invitations.",
@@ -560,13 +401,12 @@ export function createInvitationsRouter(
         const normalizedEmail = String(req.body.email).trim().toLowerCase();
         const roleId = String(req.body.role).trim();
         const requestedFacilityIds: string[] = Array.isArray(req.body.facility_ids)
-          ? Array.from(new Set(req.body.facility_ids.map((id: string) => id.trim()).filter(Boolean)))
+          ? Array.from(
+              new Set(req.body.facility_ids.map((id: string) => id.trim()).filter(Boolean))
+            )
           : [];
 
-        const roleRow = db
-          .prepare("SELECT id, name FROM Roles WHERE id = ?")
-          .get(roleId) as { id: string; name: string } | undefined;
-
+        const roleRow = await tenantStore.getRoleByKey(roleId);
         if (!roleRow) {
           return res.status(400).json({
             error: "Selected role does not exist.",
@@ -574,10 +414,7 @@ export function createInvitationsRouter(
           });
         }
 
-        const orgRow = db
-          .prepare("SELECT id, name FROM Organizations WHERE id = ?")
-          .get(authContext.organizationId) as { id: string; name: string } | undefined;
-
+        const orgRow = await tenantStore.getOrganizationSummary(authContext.organizationId);
         if (!orgRow) {
           return res.status(404).json({
             error: "Organization not found.",
@@ -585,9 +422,7 @@ export function createInvitationsRouter(
           });
         }
 
-        const orgLocations = db
-          .prepare("SELECT id FROM Locations WHERE organization_id = ? ORDER BY id ASC")
-          .all(authContext.organizationId) as Array<{ id: string }>;
+        const orgLocations = await tenantStore.listOrgFacilities(authContext.organizationId);
         const validOrgLocationSet = new Set(orgLocations.map((loc) => loc.id));
 
         for (const facId of requestedFacilityIds) {
@@ -608,19 +443,11 @@ export function createInvitationsRouter(
                 ? [orgLocations[0].id]
                 : [];
 
-        const existingOrgMember = db
-          .prepare(
-            `
-            SELECT u.id
-            FROM Users u
-            JOIN User_Access ua ON ua.user_id = u.id
-            WHERE LOWER(u.email) = ? AND u.organization_id = ?
-            LIMIT 1
-          `
-          )
-          .get(normalizedEmail, authContext.organizationId) as { id: string } | undefined;
-
-        if (existingOrgMember) {
+        const alreadyMember = await tenantStore.isEmailMemberOfOrg(
+          authContext.organizationId,
+          normalizedEmail
+        );
+        if (alreadyMember) {
           return res.status(409).json({
             error: "A user with this email address already belongs to your organization.",
             code: "USER_ALREADY_IN_ORGANIZATION",
@@ -634,36 +461,19 @@ export function createInvitationsRouter(
         ).toISOString();
         const createdAt = new Date().toISOString();
 
-        db.transaction(() => {
-          // Supersede any existing pending invite for the same email in this org
-          db.prepare(
-            "UPDATE Organization_Invitations SET status = 'revoked' WHERE organization_id = ? AND LOWER(email) = ? AND status = 'pending'"
-          ).run(authContext.organizationId, normalizedEmail);
+        await tenantStore.createInvitation({
+          id: inviteId,
+          organizationId: authContext.organizationId,
+          email: normalizedEmail,
+          role: roleId,
+          facilityIds: effectiveFacilityIds,
+          tokenHash,
+          invitedBy: authContext.userId,
+          expiresAt,
+          createdAt,
+        });
 
-          db.prepare(
-            `
-            INSERT INTO Organization_Invitations
-              (id, organization_id, email, role, facility_ids, token_hash, invited_by, status, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-          `
-          ).run(
-            inviteId,
-            authContext.organizationId,
-            normalizedEmail,
-            roleId,
-            JSON.stringify(effectiveFacilityIds),
-            tokenHash,
-            authContext.userId,
-            expiresAt,
-            createdAt
-          );
-        })();
-
-        const inviterRow = db
-          .prepare("SELECT firstName, lastName, email FROM Users WHERE id = ?")
-          .get(authContext.userId) as
-          | { firstName: string | null; lastName: string | null; email: string }
-          | undefined;
+        const inviterRow = await tenantStore.getUserById(authContext.userId);
         const inviterName = inviterRow
           ? [inviterRow.firstName, inviterRow.lastName].filter(Boolean).join(" ").trim() ||
             inviterRow.email
@@ -720,6 +530,18 @@ export function createInvitationsRouter(
           inviteUrl,
         });
       } catch (error) {
+        if (error instanceof TenantStoreDomainError) {
+          return res.status(error.statusCode).json({
+            error: error.message,
+            code: error.code,
+          });
+        }
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("POST /api/invitations error:", error);
         res.status(500).json({
           error: "Failed to create invitation.",
@@ -744,37 +566,21 @@ export function createInvitationsRouter(
         const authContext = getAuthContext(res);
         const inviteId = String(req.params.id).trim();
 
-        const existing = db
-          .prepare(
-            "SELECT id, organization_id, email, role, status FROM Organization_Invitations WHERE id = ? AND organization_id = ?"
-          )
-          .get(inviteId, authContext.organizationId) as
-          | {
-              id: string;
-              organization_id: string;
-              email: string;
-              role: string;
-              status: string;
-            }
-          | undefined;
+        const result = await tenantStore.revokeInvitation(authContext.organizationId, inviteId);
 
-        if (!existing) {
+        if (result.status === "not_found") {
           return res.status(404).json({
             error: "Invitation not found.",
             code: "INVITATION_NOT_FOUND",
           });
         }
 
-        if (existing.status !== "pending") {
+        if (result.status === "not_revocable") {
           return res.status(409).json({
-            error: `Cannot revoke an invitation that is already ${existing.status}.`,
+            error: `Cannot revoke an invitation that is already ${result.currentStatus}.`,
             code: "INVITATION_NOT_REVOCABLE",
           });
         }
-
-        db.prepare(
-          "UPDATE Organization_Invitations SET status = 'revoked' WHERE id = ? AND organization_id = ?"
-        ).run(inviteId, authContext.organizationId);
 
         const reqAudit = extractRequestAuditContext(req);
         await auditService.record({
@@ -787,8 +593,8 @@ export function createInvitationsRouter(
           ipAddress: reqAudit.ipAddress,
           userAgent: reqAudit.userAgent,
           metadata: {
-            email: existing.email,
-            role: existing.role,
+            email: result.invitation.email,
+            role: result.invitation.role,
           },
         });
 
@@ -797,6 +603,18 @@ export function createInvitationsRouter(
           status: "revoked",
         });
       } catch (error) {
+        if (error instanceof TenantStoreDomainError) {
+          return res.status(error.statusCode).json({
+            error: error.message,
+            code: error.code,
+          });
+        }
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("DELETE /api/invitations/:id error:", error);
         res.status(500).json({
           error: "Failed to revoke invitation.",
