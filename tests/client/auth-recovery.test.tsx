@@ -108,7 +108,7 @@ describe("Auth error recovery (RoleRouter & LandingPage)", () => {
       <MemoryRouter initialEntries={["/router"]}>
         <Routes>
           <Route path="/router" element={<RoleRouter />} />
-          <Route path="/admin" element={<div>Admin Panel Loaded</div>} />
+          <Route path="/dashboard" element={<div>Unified Staff Dashboard Loaded</div>} />
           <Route path="/" element={<div>Landing Home</div>} />
         </Routes>
       </MemoryRouter>
@@ -124,7 +124,7 @@ describe("Auth error recovery (RoleRouter & LandingPage)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Retry Authentication/i }));
 
-    expect(await screen.findByText("Admin Panel Loaded")).toBeInTheDocument();
+    expect(await screen.findByText("Unified Staff Dashboard Loaded")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 

@@ -6,11 +6,14 @@ import { useAuthSafe } from "../contexts/AuthContext";
 
 const STAFF_ROLE_IDS = new Set([
   "admin",
+  "org_admin",
+  "super_admin",
   "director",
   "case_manager",
   "facilities",
   "hr",
   "outreach",
+  "staff",
 ]);
 
 export interface ProtectedRouteProps {
@@ -146,7 +149,8 @@ export default function ProtectedRoute({
     !anyCapability.some((cap) => capabilities.includes(cap));
 
   if ((staffOnly && !isStaffMember) || missingRequiredCap || missingAnyCap) {
-    const isResidentOnly = !isStaffMember && roles.includes("resident");
+    const isResidentOnly =
+      !isStaffMember && (roles.includes("resident") || roles.includes("client"));
     return (
       <div className="min-h-screen flex items-center justify-center bg-zinc-50 p-6">
         <div className="max-w-md w-full bg-white p-8 rounded-3xl border border-zinc-200 shadow-xl text-center">

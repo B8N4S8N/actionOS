@@ -61,6 +61,8 @@ export const ALL_STAFF_CAPABILITIES: readonly Capability[] = [
 export const ROLE_CAPABILITIES: Record<string, readonly Capability[]> = {
   admin: ALL_STAFF_CAPABILITIES,
   director: ALL_STAFF_CAPABILITIES,
+  org_admin: ALL_STAFF_CAPABILITIES,
+  super_admin: ALL_STAFF_CAPABILITIES,
   case_manager: [
     "facility:read",
     "inventory:read",
@@ -105,10 +107,24 @@ export const ROLE_CAPABILITIES: Record<string, readonly Capability[]> = {
     "operations:read",
     "operations:write",
   ],
+  staff: [
+    "facility:read",
+    "inventory:read",
+    "incidents:read",
+    "incidents:write",
+    "operations:read",
+    "operations:write",
+  ],
   resident: ["resident:self"],
+  client: ["resident:self"],
 };
 
-export const ORG_WIDE_ROLES = new Set<string>(["admin", "director"]);
+export const ORG_WIDE_ROLES = new Set<string>([
+  "admin",
+  "director",
+  "org_admin",
+  "super_admin",
+]);
 
 export interface VerifiedClerkIdentity {
   clerkUserId: string;

@@ -76,6 +76,25 @@ function parseSyncError(status: number, bodyText: string): RoutingErrorState {
   };
 }
 
+const STAFF_ROLES = new Set([
+  "admin",
+  "org_admin",
+  "super_admin",
+  "director",
+  "case_manager",
+  "facilities",
+  "hr",
+  "outreach",
+  "staff",
+]);
+
+export function computePostSyncRoute(roles: string[]): string {
+  if (roles.some((role) => STAFF_ROLES.has(role))) {
+    return "/dashboard";
+  }
+  return "/client";
+}
+
 export default function RoleRouter() {
   const { isLoaded, isSignedIn, user } = useUser();
   const { getToken, sessionId, signOut } = useAuth();
@@ -165,19 +184,7 @@ export default function RoleRouter() {
               ? dbUser.roles
               : dbUser.access?.map((a) => a.role_id) || [];
 
-          if (roles.includes("admin") || roles.includes("director")) {
-            navigate("/admin", { replace: true });
-          } else if (roles.includes("case_manager")) {
-            navigate("/case-manager", { replace: true });
-          } else if (roles.includes("hr")) {
-            navigate("/hr", { replace: true });
-          } else if (roles.includes("outreach")) {
-            navigate("/outreach", { replace: true });
-          } else if (roles.includes("facilities")) {
-            navigate("/dashboard", { replace: true });
-          } else {
-            navigate("/client", { replace: true });
-          }
+          navigate(computePostSyncRoute(roles), { replace: true });
         } else {
           const errText = await res.text();
           let needsOnboardingFlag = false;

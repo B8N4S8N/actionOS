@@ -113,12 +113,12 @@ describe("Frontend authenticated fetch (apiFetch) and ProtectedRoute guards", ()
       <MemoryRouter initialEntries={["/router"]}>
         <Routes>
           <Route path="/router" element={<RoleRouter />} />
-          <Route path="/case-manager" element={<div>Case Manager Loaded</div>} />
+          <Route path="/dashboard" element={<div>Unified Staff Dashboard Loaded</div>} />
         </Routes>
       </MemoryRouter>
     );
 
-    expect(await screen.findByText("Case Manager Loaded")).toBeInTheDocument();
+    expect(await screen.findByText("Unified Staff Dashboard Loaded")).toBeInTheDocument();
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("/api/auth/sync");
