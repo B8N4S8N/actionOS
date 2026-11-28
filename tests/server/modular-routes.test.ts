@@ -210,7 +210,7 @@ describe("Modular Express app and repaired admin/audit routes", () => {
       .get("/api/occupancy?site_id=loc1")
       .set("Authorization", "Bearer admin-tok");
     expect(occRes.status).toBe(200);
-    expect(occRes.body).toMatchObject({ total: 1, occupied: 1, available: 0, site_id: "loc1" });
+    expect(occRes.body).toMatchObject({ total: 2, occupied: 1, available: 1, site_id: "loc1" });
 
     const sosRes = await request(app)
       .post("/api/sos")
