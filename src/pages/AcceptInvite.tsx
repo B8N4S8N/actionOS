@@ -63,7 +63,9 @@ interface AcceptErrorState {
 }
 
 function getDestinationForRoles(roles: string[]): string {
-  if (roles.includes("admin") || roles.includes("director")) return "/admin";
+  if (roles.includes("org_admin") || roles.includes("admin") || roles.includes("director")) {
+    return "/dashboard";
+  }
   if (roles.includes("case_manager")) return "/case-manager";
   if (roles.includes("hr")) return "/hr";
   if (roles.includes("outreach")) return "/outreach";
@@ -76,7 +78,7 @@ export default function AcceptInvite() {
   const navigate = useNavigate();
   const { isLoaded, isSignedIn, user } = useUser();
   const { getToken, signOut } = useAuth();
-  const { applySyncedUser, refreshUserData } = useAuthSafe();
+  const { applySyncedUser } = useAuthSafe();
 
   const [preview, setPreview] = useState<InvitePreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(true);
@@ -194,7 +196,6 @@ export default function AcceptInvite() {
       setAcceptedSuccess(true);
       const profile = data as SyncedUserPayload;
       applySyncedUser(profile);
-      void refreshUserData();
 
       const roles =
         Array.isArray(profile.roles) && profile.roles.length > 0
@@ -213,7 +214,7 @@ export default function AcceptInvite() {
     } finally {
       setIsAccepting(false);
     }
-  }, [token, getToken, applySyncedUser, refreshUserData, navigate]);
+  }, [token, getToken, applySyncedUser, navigate]);
 
   // Automatically accept once preview confirms pending & user is signed in
   useEffect(() => {

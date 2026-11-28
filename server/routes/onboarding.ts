@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import type Database from "better-sqlite3";
 import { Router, type Request } from "express";
-import { CORE_WORKSPACE_MODULE_KEYS } from "../db/sqlite.js";
+import { CORE_WORKSPACE_MODULE_KEYS, ensureSystemRoles } from "../db/sqlite.js";
 import { getVerifiedIdentity, type AuthGuards } from "../middleware/auth.js";
 import type { RateLimiters } from "../middleware/rate-limit.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
@@ -99,7 +99,15 @@ export function createOnboardingRouter(
 
         if (existingUser) {
           const existingAccess = db
-            .prepare("SELECT COUNT(*) as count FROM User_Access WHERE user_id = ?")
+            .prepare(
+              `
+              SELECT COUNT(*) as count
+              FROM User_Access ua
+              JOIN Roles r ON ua.role_id = r.id
+              JOIN Locations l ON ua.location_id = l.id
+              WHERE ua.user_id = ?
+            `
+            )
             .get(existingUser.id) as { count: number };
 
           if (existingUser.organization_id && existingAccess.count > 0) {
@@ -114,7 +122,7 @@ export function createOnboardingRouter(
         const input = req.body as OnboardingOrganizationInput;
         const orgId = crypto.randomUUID();
         const slug = generateUniqueSlug(db, input.organizationName);
-        const facilityId = `loc_${crypto.randomBytes(6).toString("hex")}`;
+        const facilityId = crypto.randomUUID();
         const highlightedModules = new Set(
           input.selectedModules && input.selectedModules.length > 0
             ? input.selectedModules
@@ -154,11 +162,13 @@ export function createOnboardingRouter(
         ).toISOString();
 
         const createdUser = db.transaction(() => {
+          ensureSystemRoles(db);
+
           db.prepare(
             `
             INSERT INTO Organizations
-              (id, name, slug, status, plan_tier, subscription_status, organization_type, timezone, settings_json)
-            VALUES (?, ?, ?, 'active', 'free_full_access', 'active', ?, ?, ?)
+              (id, name, slug, status, plan_tier, subscription_status, organization_type, timezone, settings_json, created_by)
+            VALUES (?, ?, ?, 'active', 'free_full_access', 'active', ?, ?, ?, ?)
           `
           ).run(
             orgId,
@@ -166,7 +176,8 @@ export function createOnboardingRouter(
             slug,
             input.organizationType ?? null,
             input.timezone || "America/Los_Angeles",
-            settingsJson
+            settingsJson,
+            clerkId
           );
 
           db.prepare(
@@ -216,6 +227,8 @@ export function createOnboardingRouter(
           }
 
           if (existingUser && existingUser.id === clerkId) {
+            // Clear any dangling role/location assignments before attaching canonical org_admin access
+            db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(clerkId);
             db.prepare(
               `
               UPDATE Users
@@ -245,9 +258,14 @@ export function createOnboardingRouter(
             );
           }
 
-          db.prepare(
-            "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, 'admin', ?, ?)"
-          ).run(clerkId, facilityId, orgId);
+          const creatorAccessResult = db
+            .prepare(
+              "INSERT INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, 'org_admin', ?, ?)"
+            )
+            .run(clerkId, facilityId, orgId);
+          if (creatorAccessResult.changes !== 1) {
+            throw new Error("Failed to persist org_admin membership for organization creator.");
+          }
 
           const insertInvite = db.prepare(
             `
@@ -369,7 +387,16 @@ export function createOnboardingRouter(
           });
         }
 
-        const { profile } = hydrateUserTenantProfile(db, createdUser, clerkId);
+        const { profile, access } = hydrateUserTenantProfile(db, createdUser, clerkId);
+        if (
+          access.length === 0 ||
+          !profile.roles.includes("org_admin") ||
+          !profile.capabilities.includes("org:manage")
+        ) {
+          throw new Error(
+            "Organization onboarding completed without verified org_admin access."
+          );
+        }
 
         res.status(201).json({
           ...profile,

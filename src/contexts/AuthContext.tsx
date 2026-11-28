@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -74,6 +75,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
+  const syncVersionRef = useRef(0);
 
   useEffect(() => {
     setAuthTokenProvider(() => getToken());
@@ -83,6 +85,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [getToken]);
 
   const applySyncedUser = useCallback((payload: SyncedUserPayload) => {
+    syncVersionRef.current += 1;
+
     const derivedRoles =
       Array.isArray(payload.roles) && payload.roles.length > 0
         ? payload.roles
@@ -93,7 +97,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       Array.isArray(payload.facility_ids) && payload.facility_ids.length > 0
         ? payload.facility_ids
         : Array.isArray(payload.facilities) && payload.facilities.length > 0
-          ? payload.facilities.map((f) => f.id)
+          ? payload.facilities.map((f) => f.id).filter(Boolean)
           : Array.isArray(payload.access)
             ? Array.from(
                 new Set(
@@ -107,6 +111,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const resolvedOrgId =
       payload.organization_id ?? payload.access?.[0]?.organization_id ?? null;
     const resolvedSiteId = payload.site_id ?? derivedFacilityIds[0] ?? null;
+    const provisioned = Boolean(resolvedOrgId) && derivedRoles.length > 0;
 
     setOrganizationId(resolvedOrgId);
     setActiveOrganizationId(resolvedOrgId);
@@ -116,14 +121,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setRoleId(payload.role_id ?? derivedRoles[0] ?? null);
     setRole(payload.role ?? payload.access?.[0]?.role_name ?? null);
     setCapabilities(Array.isArray(payload.capabilities) ? payload.capabilities : []);
-    setIsProvisioned(true);
-    setNeedsOnboarding(false);
+    setIsProvisioned(provisioned);
+    setNeedsOnboarding(!provisioned);
     setError(null);
     setErrorCode(null);
     setIsLoading(false);
   }, []);
 
   const fetchUserData = useCallback(async () => {
+    const requestVersion = ++syncVersionRef.current;
+
     if (!user || !isSignedIn) {
       setOrganizationId(null);
       setActiveOrganizationId(null);
@@ -149,6 +156,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const token = await getToken();
       const response = await apiFetch("/api/auth/user-data", { token });
 
+      if (requestVersion !== syncVersionRef.current) {
+        return;
+      }
+
       if (!response.ok) {
         let parsed: { error?: string; code?: string; needsOnboarding?: boolean } = {};
         try {
@@ -159,6 +170,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           };
         } catch {
           // Non-JSON error body
+        }
+
+        if (requestVersion !== syncVersionRef.current) {
+          return;
         }
 
         setIsProvisioned(false);
@@ -179,14 +194,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       const data = (await response.json()) as SyncedUserPayload;
+      if (requestVersion !== syncVersionRef.current) {
+        return;
+      }
       applySyncedUser(data);
     } catch (err) {
+      if (requestVersion !== syncVersionRef.current) {
+        return;
+      }
       console.error("Failed to fetch user context:", err);
       setIsProvisioned(false);
       setError(err instanceof Error ? err.message : "Failed to fetch user data");
       setErrorCode("NETWORK_ERROR");
     } finally {
-      setIsLoading(false);
+      if (requestVersion === syncVersionRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [user, isSignedIn, getToken, applySyncedUser]);
 

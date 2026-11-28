@@ -1464,6 +1464,7 @@ export default function AdminPanel() {
                   value={showEditUser.role_id || ""}
                   onChange={e => setShowEditUser({...showEditUser, role_id: e.target.value})}
                 >
+                  <option value="org_admin">Organization Admin</option>
                   <option value="admin">Super Admin</option>
                   <option value="director">Director</option>
                   <option value="case_manager">Case Manager</option>

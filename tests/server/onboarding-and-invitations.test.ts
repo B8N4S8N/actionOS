@@ -197,7 +197,8 @@ describe("Self-serve Organization Onboarding & Email Invitations API (DEC-15)", 
 
     expect(createRes.status).toBe(201);
     expect(createRes.body.needsOnboarding).toBe(false);
-    expect(createRes.body.roles).toContain("admin");
+    expect(createRes.body.roles).toContain("org_admin");
+    expect(createRes.body.capabilities).toContain("org:manage");
     expect(createRes.body.organization_id).not.toBe(DEFAULT_ORG_ID);
     expect(createRes.body.organization).toMatchObject({
       name: "Hope Harbor Services",
@@ -246,7 +247,8 @@ describe("Self-serve Organization Onboarding & Email Invitations API (DEC-15)", 
       .send({});
     expect(syncAfter.status).toBe(200);
     expect(syncAfter.body.organization_id).toBe(createRes.body.organization_id);
-    expect(syncAfter.body.roles).toContain("admin");
+    expect(syncAfter.body.roles).toContain("org_admin");
+    expect(syncAfter.body.capabilities).toContain("org:manage");
   });
 
   it("handles full invitation lifecycle: hashed storage, safe preview, email-match enforcement, single-use acceptance, revocation, expiry, and tenant isolation", async () => {

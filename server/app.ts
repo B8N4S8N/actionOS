@@ -12,6 +12,7 @@ import {
 import { createRateLimiters, type RateLimitOptions } from "./middleware/rate-limit.js";
 import { registerRoutes } from "./routes/index.js";
 import { createAuditService, type AuditService } from "./services/audit.js";
+import { repairOrphanedOrgAdmins } from "./services/org-admin-repair.js";
 
 export interface CreateAppOptions {
   dbPath?: string;
@@ -19,6 +20,11 @@ export interface CreateAppOptions {
   enableVite?: boolean;
   serveStatic?: boolean;
   seedDefaults?: boolean;
+  /**
+   * Runs the safe, idempotent startup repair for any organization missing an admin
+   * membership (`org_admin`, `admin`, `super_admin`). Defaults to true.
+   */
+  repairOrphanedOrgAdmins?: boolean;
   /**
    * Optional verifier injected in unit/integration tests to verify requests
    * without calling live Clerk APIs. Never weakens production defaults when omitted.
@@ -36,6 +42,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     dbPath: options.dbPath,
     seedDefaults: options.seedDefaults ?? true,
   });
+
+  if (options.repairOrphanedOrgAdmins ?? true) {
+    try {
+      const repairResult = repairOrphanedOrgAdmins(sqliteDb);
+      if (repairResult.repairedOrgs.length > 0) {
+        console.info(
+          `[Auth] Repaired missing org_admin membership for ${repairResult.repairedOrgs.length} organization(s).`
+        );
+      }
+    } catch (repairErr) {
+      console.warn("[Auth] Non-fatal error during orphaned org admin repair check:", repairErr);
+    }
+  }
 
   const pgConnectionString =
     options.databaseUrl !== undefined ? options.databaseUrl : config.databaseUrl;

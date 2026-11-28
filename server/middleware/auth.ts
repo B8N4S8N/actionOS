@@ -422,16 +422,24 @@ export function createRequireTenant(db: Database.Database): RequestHandler {
       });
     }
 
+    const normalizedClerkId = identity.clerkUserId.trim();
+    if (!normalizedClerkId) {
+      return res.status(401).json({
+        error: "Authentication required.",
+        code: "UNAUTHENTICATED",
+      });
+    }
+
     let user = db
       .prepare("SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?")
-      .get(identity.clerkUserId) as DbUserRow | undefined;
+      .get(normalizedClerkId) as DbUserRow | undefined;
 
     if (!user && identity.email && identity.emailVerified) {
       user = db
         .prepare(
           "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE LOWER(email) = ?"
         )
-        .get(identity.email.toLowerCase()) as DbUserRow | undefined;
+        .get(identity.email.trim().toLowerCase()) as DbUserRow | undefined;
     }
 
     if (!user) {
