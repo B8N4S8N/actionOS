@@ -25,6 +25,114 @@ interface DbUserRow {
   status: string;
 }
 
+export interface OrganizationSummary {
+  id: string;
+  name: string;
+  slug: string;
+  plan_tier: string;
+  subscription_status: string;
+  organization_type: string | null;
+  timezone: string;
+}
+
+export interface HydratedUserProfile extends DbUserRow {
+  clerk_user_id: string;
+  organization_id: string;
+  needsOnboarding: false;
+  roles: string[];
+  capabilities: string[];
+  facilities: Array<{ id: string; name: string; type?: string | null; address?: string | null }>;
+  access: UserAccessRecord[];
+  organization: OrganizationSummary | null;
+  entitlements: string[];
+}
+
+export function hydrateUserTenantProfile(
+  db: Database.Database,
+  user: DbUserRow,
+  clerkId: string
+): { profile: HydratedUserProfile; access: UserAccessRecord[] } {
+  const fallbackOrgId = user.organization_id ?? DEFAULT_ORG_ID;
+  const access = db
+    .prepare(
+      `
+      SELECT
+        r.id as role_id,
+        r.name as role_name,
+        l.id as location_id,
+        l.name as location_name,
+        COALESCE(l.organization_id, ua.organization_id, ?) as organization_id
+      FROM User_Access ua
+      JOIN Roles r ON ua.role_id = r.id
+      JOIN Locations l ON ua.location_id = l.id
+      WHERE ua.user_id = ?
+    `
+    )
+    .all(fallbackOrgId, user.id) as UserAccessRecord[];
+
+  const resolvedOrgId = access[0]?.organization_id ?? fallbackOrgId;
+  const roles = Array.from(new Set(access.map((a) => a.role_id)));
+  const capabilities = deriveCapabilitiesForRoles(roles);
+  const isOrgWide = roles.some((roleId) => ORG_WIDE_ROLES.has(roleId));
+
+  const facilities = isOrgWide
+    ? (db
+        .prepare("SELECT id, name, type, address FROM Locations WHERE organization_id = ?")
+        .all(resolvedOrgId) as Array<{
+        id: string;
+        name: string;
+        type: string | null;
+        address: string | null;
+      }>)
+    : Array.from(
+        new Map(
+          access.map((a) => [a.location_id, { id: a.location_id, name: a.location_name }])
+        ).values()
+      );
+
+  const organization =
+    (db
+      .prepare(
+        `
+        SELECT
+          id,
+          name,
+          slug,
+          COALESCE(plan_tier, 'free_full_access') as plan_tier,
+          COALESCE(subscription_status, 'active') as subscription_status,
+          organization_type,
+          COALESCE(timezone, 'UTC') as timezone
+        FROM Organizations
+        WHERE id = ?
+      `
+      )
+      .get(resolvedOrgId) as OrganizationSummary | undefined) ?? null;
+
+  const entitlements = (
+    db
+      .prepare(
+        "SELECT module_key FROM Module_Entitlements WHERE organization_id = ? AND enabled = 1 ORDER BY module_key ASC"
+      )
+      .all(resolvedOrgId) as Array<{ module_key: string }>
+  ).map((row) => row.module_key);
+
+  return {
+    access,
+    profile: {
+      ...user,
+      clerk_user_id: clerkId,
+      organization_id: resolvedOrgId,
+      needsOnboarding: false,
+      roles,
+      capabilities,
+      facilities,
+      access,
+      organization,
+      entitlements,
+    },
+  };
+}
+
 export function createAuthRouter(
   db: Database.Database,
   auditService: AuditService,
@@ -203,23 +311,7 @@ export function createAuthRouter(
           }
         }
 
-        const organizationId = user.organization_id ?? DEFAULT_ORG_ID;
-        const access = db
-          .prepare(
-            `
-            SELECT
-              r.id as role_id,
-              r.name as role_name,
-              l.id as location_id,
-              l.name as location_name,
-              COALESCE(l.organization_id, ua.organization_id, ?) as organization_id
-            FROM User_Access ua
-            JOIN Roles r ON ua.role_id = r.id
-            JOIN Locations l ON ua.location_id = l.id
-            WHERE ua.user_id = ?
-          `
-          )
-          .all(organizationId, user.id) as UserAccessRecord[];
+        const { profile, access } = hydrateUserTenantProfile(db, user, clerkId);
 
         if (access.length === 0 && !isBootstrapAdmin) {
           return res.status(403).json({
@@ -230,44 +322,20 @@ export function createAuthRouter(
           });
         }
 
-        const resolvedOrgId = access[0]?.organization_id ?? organizationId;
-        const roles = Array.from(new Set(access.map((a) => a.role_id)));
-        const capabilities = deriveCapabilitiesForRoles(roles);
-        const isOrgWide = roles.some((roleId) => ORG_WIDE_ROLES.has(roleId));
-
-        const facilities = isOrgWide
-          ? (db
-              .prepare("SELECT id, name, type FROM Locations WHERE organization_id = ?")
-              .all(resolvedOrgId) as Array<{ id: string; name: string; type: string | null }>)
-          : Array.from(
-              new Map(
-                access.map((a) => [a.location_id, { id: a.location_id, name: a.location_name }])
-              ).values()
-            );
-
         const reqAudit = extractRequestAuditContext(req);
         await auditService.record({
           actorId: user.id,
-          organizationId: resolvedOrgId,
-          facilityId: facilities[0]?.id ?? null,
+          organizationId: profile.organization_id,
+          facilityId: profile.facilities[0]?.id ?? null,
           resourceType: "auth",
           resourceId: user.id,
           action: bootstrapped ? "BOOTSTRAP_ADMIN_PROVISIONED" : "USER_AUTH_SYNCED",
           ipAddress: reqAudit.ipAddress,
           userAgent: reqAudit.userAgent,
-          metadata: { roles, emailVerified: identity.emailVerified },
+          metadata: { roles: profile.roles, emailVerified: identity.emailVerified },
         });
 
-        res.json({
-          ...user,
-          clerk_user_id: clerkId,
-          organization_id: resolvedOrgId,
-          needsOnboarding: false,
-          roles,
-          capabilities,
-          facilities,
-          access,
-        });
+        res.json(profile);
       } catch (error: unknown) {
         console.error("[Sync] Critical error:", error);
         res.status(500).json({

@@ -16,6 +16,20 @@ export interface InitSqliteOptions {
 
 export const DEFAULT_ORG_ID = "00000000-0000-4000-8000-000000000001";
 
+export const CORE_WORKSPACE_MODULE_KEYS = [
+  "inventory",
+  "facilities",
+  "operations",
+  "case_management",
+  "outreach",
+  "maintenance",
+  "hr",
+  "incidents",
+  "hmis",
+] as const;
+
+export type WorkspaceModuleKey = (typeof CORE_WORKSPACE_MODULE_KEYS)[number];
+
 const DEFAULT_ROLES = [
   { id: "admin", name: "Super Admin", description: "Full organization administrator", is_meta: 1 },
   { id: "director", name: "Director", description: "Program and operations director", is_meta: 1 },
@@ -97,8 +111,50 @@ export function initDatabase(
     name TEXT NOT NULL,
     slug TEXT UNIQUE NOT NULL,
     status TEXT DEFAULT 'active',
+    plan_tier TEXT NOT NULL DEFAULT 'free_full_access',
+    subscription_status TEXT NOT NULL DEFAULT 'active',
+    organization_type TEXT,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    settings_json TEXT NOT NULL DEFAULT '{}',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
+
+  CREATE TABLE IF NOT EXISTS Module_Entitlements (
+    id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL,
+    module_key TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    granted_by TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(organization_id, module_key),
+    FOREIGN KEY (organization_id) REFERENCES Organizations(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS Organization_Invitations (
+    id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    role TEXT NOT NULL,
+    facility_ids TEXT NOT NULL DEFAULT '[]',
+    token_hash TEXT UNIQUE NOT NULL,
+    invited_by TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    expires_at DATETIME NOT NULL,
+    accepted_at DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (organization_id) REFERENCES Organizations(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_module_entitlements_org
+    ON Module_Entitlements(organization_id);
+  CREATE INDEX IF NOT EXISTS idx_org_invitations_org
+    ON Organization_Invitations(organization_id);
+  CREATE INDEX IF NOT EXISTS idx_org_invitations_email
+    ON Organization_Invitations(organization_id, email);
+  CREATE INDEX IF NOT EXISTS idx_org_invitations_status
+    ON Organization_Invitations(status);
 
   CREATE TABLE IF NOT EXISTS Locations (
     id TEXT PRIMARY KEY,
@@ -318,6 +374,12 @@ export function initDatabase(
   );
   `);
 
+  ensureColumn(db, "Organizations", "plan_tier TEXT NOT NULL DEFAULT 'free_full_access'");
+  ensureColumn(db, "Organizations", "subscription_status TEXT NOT NULL DEFAULT 'active'");
+  ensureColumn(db, "Organizations", "organization_type TEXT");
+  ensureColumn(db, "Organizations", "timezone TEXT NOT NULL DEFAULT 'UTC'");
+  ensureColumn(db, "Organizations", "settings_json TEXT NOT NULL DEFAULT '{}'");
+
   // Idempotent column upgrades for pre-existing local SQLite databases
   const tenantTables = [
     "Locations",
@@ -392,8 +454,15 @@ export function initDatabase(
 
   if (seedDefaults) {
     db.prepare(
-      "INSERT OR IGNORE INTO Organizations (id, name, slug, status) VALUES (?, ?, ?, ?)"
-    ).run(DEFAULT_ORG_ID, "Default Organization", "default", "active");
+      "INSERT OR IGNORE INTO Organizations (id, name, slug, status, plan_tier, subscription_status) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(DEFAULT_ORG_ID, "Default Organization", "default", "active", "free_full_access", "active");
+
+    const insertEntitlement = db.prepare(
+      "INSERT OR IGNORE INTO Module_Entitlements (id, organization_id, module_key, enabled, config_json) VALUES (?, ?, ?, 1, '{}')"
+    );
+    for (const moduleKey of CORE_WORKSPACE_MODULE_KEYS) {
+      insertEntitlement.run(`ent-${DEFAULT_ORG_ID}-${moduleKey}`, DEFAULT_ORG_ID, moduleKey);
+    }
 
     const insertRole = db.prepare(
       "INSERT OR IGNORE INTO Roles (id, name, description, is_meta) VALUES (?, ?, ?, ?)"

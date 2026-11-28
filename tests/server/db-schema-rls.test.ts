@@ -26,6 +26,7 @@ describe("PostgreSQL Drizzle schema integrity", () => {
     "membership_roles",
     "facility_assignments",
     "module_entitlements",
+    "organization_invitations",
     "dashboard_templates",
     "dashboard_widget_grants",
     "user_dashboard_layouts",
@@ -109,10 +110,18 @@ describe("PostgreSQL Drizzle schema integrity", () => {
 
 describe("Drizzle SQL migrations, RLS policies, and audit immutability trigger", () => {
   const journalPath = path.join(drizzleDir, "meta", "_journal.json");
-  const initSqlPath = path.join(drizzleDir, "0000_init_multi_tenant_schema.sql");
   const rlsSqlPath = path.join(drizzleDir, "0001_rls_and_audit_immutability.sql");
 
-  it("registers both schema and RLS/audit migrations in Drizzle journal", () => {
+  const readAllMigrationSql = () => {
+    const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as {
+      entries: Array<{ tag: string }>;
+    };
+    return journal.entries
+      .map((entry) => fs.readFileSync(path.join(drizzleDir, `${entry.tag}.sql`), "utf8"))
+      .join("\n\n");
+  };
+
+  it("registers schema, RLS/audit, and DEC-15 invitation/plan-tier migrations in Drizzle journal", () => {
     expect(fs.existsSync(journalPath)).toBe(true);
     const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as {
       entries: Array<{ tag: string }>;
@@ -120,32 +129,35 @@ describe("Drizzle SQL migrations, RLS policies, and audit immutability trigger",
     const tags = journal.entries.map((e) => e.tag);
     expect(tags).toContain("0000_init_multi_tenant_schema");
     expect(tags).toContain("0001_rls_and_audit_immutability");
+    expect(tags).toContain("0002_org_invitations_and_plan_tier");
   });
 
-  it("creates all tables and foreign keys in 0000_init_multi_tenant_schema.sql", () => {
-    const sql = fs.readFileSync(initSqlPath, "utf8");
+  it("creates all tenant-scoped tables and foreign keys across registered migrations", () => {
+    const combinedSql = readAllMigrationSql();
     for (const tableName of TENANT_SCOPED_TABLES) {
-      expect(sql).toContain(`CREATE TABLE "${tableName}"`);
+      expect(combinedSql).toContain(`CREATE TABLE "${tableName}"`);
     }
-    expect(sql).toContain("FOREIGN KEY");
+    expect(combinedSql).toContain("FOREIGN KEY");
+    expect(combinedSql).toContain("free_full_access");
+    expect(combinedSql).toContain("subscription_status");
   });
 
   it("enables and forces PostgreSQL RLS with current_setting('app.current_org_id', true) on every tenant table", () => {
-    const rlsSql = fs.readFileSync(rlsSqlPath, "utf8");
+    const combinedSql = readAllMigrationSql();
 
     for (const tableName of TENANT_SCOPED_TABLES) {
-      expect(rlsSql, `Missing ENABLE RLS for ${tableName}`).toContain(
+      expect(combinedSql, `Missing ENABLE RLS for ${tableName}`).toContain(
         `ALTER TABLE "${tableName}" ENABLE ROW LEVEL SECURITY;`
       );
-      expect(rlsSql, `Missing FORCE RLS for ${tableName}`).toContain(
+      expect(combinedSql, `Missing FORCE RLS for ${tableName}`).toContain(
         `ALTER TABLE "${tableName}" FORCE ROW LEVEL SECURITY;`
       );
-      expect(rlsSql, `Missing RLS policy for ${tableName}`).toMatch(
+      expect(combinedSql, `Missing RLS policy for ${tableName}`).toMatch(
         new RegExp(`CREATE POLICY "[a-z0-9_]+" ON "${tableName}"`, "i")
       );
     }
 
-    expect(rlsSql).toContain("current_setting('app.current_org_id', true)");
+    expect(combinedSql).toContain("current_setting('app.current_org_id', true)");
   });
 
   it("enforces append-only immutability on audit_logs via BEFORE UPDATE OR DELETE trigger", () => {

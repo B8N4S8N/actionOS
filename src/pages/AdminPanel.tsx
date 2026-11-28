@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import InventorySystem from "../components/InventorySystem";
+import InviteManager from "../components/InviteManager";
 import { apiFetch } from "../lib/api";
 import { 
   BarChart3, FileText, Users, MapPin, Download, Sparkles, 
@@ -376,17 +377,20 @@ export default function AdminPanel() {
             initial={{ opacity: 0, y: 10 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -10 }}
-            className="bg-white rounded-3xl shadow-sm border border-zinc-200 overflow-hidden"
+            className="space-y-8"
           >
-            <div className="p-6 border-b border-zinc-100 flex justify-between items-center">
-              <h2 className="text-xl font-bold">User Management</h2>
-              <button 
-                onClick={() => setShowAddUser(true)}
-                className="bg-blue-600 text-white px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2"
-              >
-                <Plus size={18} /> Add User
-              </button>
-            </div>
+            <InviteManager locations={locations} />
+
+            <div className="bg-white rounded-3xl shadow-sm border border-zinc-200 overflow-hidden">
+              <div className="p-6 border-b border-zinc-100 flex justify-between items-center">
+                <h2 className="text-xl font-bold">User Management</h2>
+                <button 
+                  onClick={() => setShowAddUser(true)}
+                  className="bg-blue-600 text-white px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2"
+                >
+                  <Plus size={18} /> Add User
+                </button>
+              </div>
             
             <div className="overflow-x-auto">
               <table className="w-full text-left">
@@ -433,6 +437,7 @@ export default function AdminPanel() {
                   ))}
                 </tbody>
               </table>
+            </div>
             </div>
           </motion.div>
         )}

@@ -1,5 +1,5 @@
 import { BrowserRouter, Routes, Route, useLocation } from "react-router-dom";
-import { SignedIn, SignIn } from "@clerk/clerk-react";
+import { SignedIn, SignIn, SignUp } from "@clerk/clerk-react";
 import LandingPage from "./pages/LandingPage";
 import Dashboard from "./pages/Dashboard";
 import ClientPortal from "./pages/ClientPortal";
@@ -7,6 +7,8 @@ import AdminPanel from "./pages/AdminPanel";
 import CaseManagerDashboard from "./pages/CaseManagerDashboard";
 import HRDashboard from "./pages/HRDashboard";
 import OutreachPanel from "./pages/OutreachPanel";
+import OnboardingWizard from "./pages/OnboardingWizard";
+import AcceptInvite from "./pages/AcceptInvite";
 import RoleRouter from "./components/RoleRouter";
 import ProtectedRoute from "./components/ProtectedRoute";
 import ActionButton from "./components/ActionButton";
@@ -63,6 +65,18 @@ export default function App() {
               </div>
             }
           />
+          <Route
+            path="/sign-up/*"
+            element={
+              <div className="min-h-screen flex items-center justify-center">
+                <SignUp routing="path" path="/sign-up" forceRedirectUrl="/router" />
+              </div>
+            }
+          />
+
+          {/* Self-Serve Onboarding & Email Invitation Acceptance (DEC-15) */}
+          <Route path="/onboarding" element={<OnboardingWizard />} />
+          <Route path="/invite/:token" element={<AcceptInvite />} />
 
           {/* Role Synchronization Router */}
           <Route path="/router" element={<RoleRouter />} />
