@@ -1,5 +1,7 @@
 # ActionOS Development Lessons
 
+> **Alignment Note (`MASTER_PLAN.md` §2 & §8, `DEC-11`):** Historical entries below remain valuable engineering lessons, with one important clarification: per [`MASTER_PLAN.md`](./MASTER_PLAN.md) §2/§8 and `DEC-11`, **disguised mocks** (fake `setTimeout` success states or hardcoded numbers masquerading as live data) are strictly forbidden, while **explicitly badged prototypes/mockups** with disabled persistence are acceptable during early demos so users and stakeholders always know what is live versus planned.
+
 This file captures lessons learned during development to prevent repeating mistakes.
 
 ---

@@ -1,3 +1,12 @@
+> **ILLUSTRATIVE ENGINEERING REFERENCE ONLY — DO NOT COPY INTO PRODUCTION UNCHANGED**
+>
+> The code snippets in this guide are illustrative conceptual patterns, **not drop-in production code**, and do not match the current repository architecture. Known discrepancies include:
+> - **SQL parameter mismatch:** Sample `audit_logs` `INSERT` statements supply 16 bound values for 15 `?` placeholders.
+> - **Authentication stack mismatch:** Session middleware examples assume Express `req.session`, whereas Action-OS uses Clerk (`@clerk/express` JWT verification per `DEC-04` in [`/MASTER_PLAN.md`](../../MASTER_PLAN.md)) and does not run custom `req.session` authentication.
+> - **Password & security rules:** Check password/MFA and retention rules against NIST SP 800-63B and legal counsel review (`DEC-13`) before implementation.
+>
+> Always verify against the authoritative [`/MASTER_PLAN.md`](../../MASTER_PLAN.md) and automated tests before adopting any snippet.
+
 # HIPAA Technical Implementation Quick Reference Guide
 
 ## Quick Start Checklist
