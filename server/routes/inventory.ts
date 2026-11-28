@@ -17,10 +17,16 @@ import {
   type InventoryMovementType,
 } from "../services/inventory.js";
 import {
+  proposeProductProfiles,
+  type GenerativeAiClient,
+} from "../services/product-profile-agent.js";
+import {
   createInventoryItemSchema,
   inventoryAdjustBodySchema,
   inventoryIdParamSchema,
   inventoryListQuerySchema,
+  inventoryProfileCommitBodySchema,
+  inventoryProfileProposeBodySchema,
   inventoryReorderBodySchema,
   inventoryTransactionBodySchema,
   inventoryTransactionsQuerySchema,
@@ -29,6 +35,8 @@ import {
   type CreateInventoryItemInput,
   type InventoryAdjustBody,
   type InventoryListQuery,
+  type InventoryProfileCommitBody,
+  type InventoryProfileProposeBody,
   type InventoryReorderBody,
   type InventoryTransactionBody,
   type InventoryTransactionsQuery,
@@ -173,6 +181,13 @@ export function createInventoryRouter(
             broughtBy: body.brought_by ?? null,
             lowStockLimit: threshold,
             qrData: body.qr_data ?? null,
+            brand: body.brand ?? null,
+            skuUpc: body.sku_upc ?? null,
+            unitSize: body.unit_size ?? null,
+            storageNotes: body.storage_notes ?? null,
+            description: body.description ?? null,
+            tags: body.tags,
+            profileSource: body.profile_source,
           },
           resolveAuditService(req),
           extractRequestAuditContext(req)
@@ -214,6 +229,93 @@ export function createInventoryRouter(
         return res.json({ success: true, id: result.id, transaction: result });
       } catch (error) {
         return handleInventoryError(res, error, "Failed to record inventory transaction.");
+      }
+    }
+  );
+
+  // Multi-stage AI Agentic Product Profile Maker: Propose-Only (DEC-08, DEC-16)
+  router.post(
+    "/api/inventory/profile/propose",
+    rateLimiters.aiRateLimiter,
+    guards.requireAuth,
+    guards.requireTenant,
+    guards.requireCapability("inventory:write"),
+    validate({ body: inventoryProfileProposeBodySchema }),
+    async (req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const body = req.body as InventoryProfileProposeBody;
+        const requestedFacilityId =
+          body.facilityId ?? body.facility_id ?? body.location_id ?? null;
+
+        if (requestedFacilityId) {
+          const facilityCheck = verifyFacilityAccess(db, authContext, requestedFacilityId);
+          if (!facilityCheck.ok) {
+            return res.status(facilityCheck.status ?? 403).json({
+              error: facilityCheck.error,
+              code: facilityCheck.code,
+            });
+          }
+        }
+
+        const existingCatalog = inventoryService.listItems(authContext, {
+          facilityId: requestedFacilityId,
+        });
+        const resolvedFacilityId =
+          requestedFacilityId ?? authContext.facilityId ?? authContext.facilityIds[0] ?? null;
+
+        const injectedAiClient = req.app?.locals?.productProfileAiClient as
+          | GenerativeAiClient
+          | null
+          | undefined;
+
+        const outcome = await proposeProductProfiles({
+          imageBase64: (body.imageBase64 ?? body.image_base64)!,
+          mimeType: body.mimeType ?? body.mime_type,
+          facilityId: resolvedFacilityId,
+          barcode: body.barcode ?? null,
+          staffNotes: body.staffNotes ?? body.staff_notes ?? null,
+          source: body.source,
+          existingCatalog,
+          ...(injectedAiClient !== undefined ? { aiClient: injectedAiClient } : {}),
+        });
+
+        return res.status(outcome.status).json(outcome.payload);
+      } catch (error) {
+        return handleInventoryError(res, error, "Failed to propose product profiles.");
+      }
+    }
+  );
+
+  // Atomic commit of human-reviewed Product Profiles (DEC-08, DEC-16)
+  router.post(
+    "/api/inventory/profile/commit",
+    guards.requireAuth,
+    guards.requireTenant,
+    guards.requireCapability("inventory:write"),
+    validate({ body: inventoryProfileCommitBodySchema }),
+    async (req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const body = req.body as InventoryProfileCommitBody;
+        const facilityId = (body.facilityId ?? body.facility_id ?? body.location_id)!;
+
+        const result = await inventoryService.commitProductProfiles(
+          authContext,
+          {
+            facilityId,
+            useCase: body.use_case ?? null,
+            broughtBy: body.brought_by ?? null,
+            source: body.source,
+            profiles: body.profiles,
+          },
+          resolveAuditService(req),
+          extractRequestAuditContext(req)
+        );
+
+        return res.json({ success: true, ...result });
+      } catch (error) {
+        return handleInventoryError(res, error, "Failed to commit product profiles.");
       }
     }
   );
