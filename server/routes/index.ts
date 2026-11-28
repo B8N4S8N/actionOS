@@ -7,6 +7,7 @@ import { createEmailService, type EmailService } from "../services/email.js";
 import { createAdminRouter } from "./admin.js";
 import { createAuthRouter } from "./auth.js";
 import { createClientsRouter } from "./clients.js";
+import { createDashboardRouter } from "./dashboard.js";
 import { createFacilitiesRouter } from "./facilities.js";
 import { createHealthRouter } from "./health.js";
 import { createHmisRouter } from "./hmis.js";
@@ -50,6 +51,7 @@ export function registerRoutes(app: express.Express, deps: RouteDependencies): v
     )
   );
   app.use(createAdminRouter(deps.db, deps.auditService, deps.guards));
+  app.use(createDashboardRouter(deps.db, deps.auditService, deps.guards));
   app.use(createInventoryRouter(deps.db, deps.guards, deps.rateLimiters));
   app.use(createClientsRouter(deps.db, deps.guards));
   app.use(createOutreachRouter(deps.db, deps.guards, deps.rateLimiters));

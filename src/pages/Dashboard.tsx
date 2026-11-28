@@ -106,7 +106,11 @@ function buildShiftSummary(
   return parts.join(" ");
 }
 
-export default function Dashboard() {
+export interface DashboardProps {
+  embedded?: boolean;
+}
+
+export default function Dashboard({ embedded = false }: DashboardProps) {
   const { siteId } = useAuthSafe();
   const [logs, setLogs] = useState<ActivityLogItem[]>([]);
   const [tasks, setTasks] = useState<WorkOrderTaskItem[]>([]);
@@ -257,7 +261,7 @@ export default function Dashboard() {
   const shiftSummary = buildShiftSummary(logs, tasks, incidents, occupancy, feeds);
 
   return (
-    <div className="p-6 md:p-10 max-w-7xl mx-auto">
+    <div className={embedded ? "p-5 md:p-6" : "p-6 md:p-10 max-w-7xl mx-auto"}>
       <PageHeader
         title="Operations Dashboard"
         subtitle={siteId ? `Active Facility: ${siteId}` : "Site Operations View"}
