@@ -8,6 +8,7 @@ import {
   createAuthGuards,
   createClerkSessionMiddleware,
   type AuthVerifier,
+  type ClerkProfileResolver,
 } from "./middleware/auth.js";
 import { createRateLimiters, type RateLimitOptions } from "./middleware/rate-limit.js";
 import { registerRoutes } from "./routes/index.js";
@@ -30,6 +31,11 @@ export interface CreateAppOptions {
    * without calling live Clerk APIs. Never weakens production defaults when omitted.
    */
   authVerifier?: AuthVerifier;
+  /**
+   * Optional profile resolver override injected in unit/integration tests to
+   * simulate lazy Clerk profile verification on cold serverless instances.
+   */
+  profileResolver?: ClerkProfileResolver;
   /**
    * Optional rate limiter overrides (used by tests to verify 429 behavior).
    */
@@ -125,6 +131,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const guards = createAuthGuards({
     db: sqliteDb,
     authVerifier: options.authVerifier,
+    profileResolver: options.profileResolver,
   });
 
   registerRoutes(app, { db: sqliteDb, auditService, guards, rateLimiters });
