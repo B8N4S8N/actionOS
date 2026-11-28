@@ -1,268 +1,126 @@
-import crypto from "crypto";
 import { Type } from "@google/genai";
 import type Database from "better-sqlite3";
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import {
   getAuthContext,
   verifyFacilityAccess,
   type AuthGuards,
 } from "../middleware/auth.js";
 import type { RateLimiters } from "../middleware/rate-limit.js";
+import { extractRequestAuditContext } from "../middleware/request-context.js";
 import { validate } from "../middleware/validate.js";
 import { getAiClient } from "../services/ai.js";
+import { createAuditService, type AuditService } from "../services/audit.js";
 import {
-  createInventorySchema,
-  idParamSchema,
-  inventoryQuerySchema,
-  inventoryTransactionSchema,
-  inventoryVisionSchema,
-  updateInventorySchema,
-} from "../validation/schemas.js";
+  createInventoryService,
+  InventoryServiceError,
+  type InventoryMovementType,
+} from "../services/inventory.js";
+import {
+  createInventoryItemSchema,
+  inventoryAdjustBodySchema,
+  inventoryIdParamSchema,
+  inventoryListQuerySchema,
+  inventoryReorderBodySchema,
+  inventoryTransactionBodySchema,
+  inventoryTransactionsQuerySchema,
+  inventoryVisionBodySchema,
+  updateInventoryItemSchema,
+  type CreateInventoryItemInput,
+  type InventoryAdjustBody,
+  type InventoryListQuery,
+  type InventoryReorderBody,
+  type InventoryTransactionBody,
+  type InventoryTransactionsQuery,
+  type InventoryVisionBody,
+  type UpdateInventoryItemInput,
+} from "../validation/inventory.js";
+
+function handleInventoryError(res: Response, error: unknown, fallbackMessage: string): Response {
+  if (error instanceof InventoryServiceError) {
+    return res.status(error.status).json({
+      error: error.message,
+      code: error.code,
+      ...(error.details ? { details: error.details } : {}),
+    });
+  }
+  console.error("[Inventory] Unexpected error:", error);
+  return res.status(500).json({
+    error: fallbackMessage,
+    code: "INVENTORY_ERROR",
+  });
+}
+
+function getVisionModelName(): string {
+  return (
+    process.env.GEMINI_VISION_MODEL?.trim() ||
+    process.env.GEMINI_MODEL?.trim() ||
+    "gemini-2.5-flash"
+  );
+}
 
 export function createInventoryRouter(
   db: Database.Database,
   guards: AuthGuards,
-  rateLimiters: RateLimiters
+  rateLimiters: RateLimiters,
+  explicitAuditService?: AuditService
 ): Router {
   const router = Router();
+  const inventoryService = createInventoryService(db);
+  const fallbackAuditService = createAuditService({ sqliteDb: db });
+
+  const resolveAuditService = (req: Request): AuditService =>
+    explicitAuditService ??
+    (req.app?.locals?.auditService as AuditService | undefined) ??
+    fallbackAuditService;
 
   router.get(
     "/api/inventory",
     guards.requireAuth,
     guards.requireTenant,
     guards.requireCapability("inventory:read"),
-    validate({ query: inventoryQuerySchema }),
+    validate({ query: inventoryListQuerySchema }),
     (_req, res) => {
-      const authContext = getAuthContext(res);
-      const { category, location_id } = (res.locals.validatedQuery ?? {}) as {
-        category?: string;
-        location_id?: string;
-      };
+      try {
+        const authContext = getAuthContext(res);
+        const query = (res.locals.validatedQuery ?? {}) as InventoryListQuery;
+        const facilityId = query.location_id || query.facility_id || null;
 
-      if (location_id) {
-        const facilityCheck = verifyFacilityAccess(db, authContext, location_id);
-        if (!facilityCheck.ok) {
-          return res.status(facilityCheck.status).json({
-            error: facilityCheck.error,
-            code: facilityCheck.code,
-          });
-        }
-      }
-
-      const conditions: string[] = ["i.organization_id = ?"];
-      const params: unknown[] = [authContext.organizationId];
-
-      if (category) {
-        conditions.push("i.category = ?");
-        params.push(category);
-      }
-      if (location_id) {
-        conditions.push("i.location_id = ?");
-        params.push(location_id);
-      } else if (!authContext.isOrgWide) {
-        if (authContext.facilityIds.length === 0) {
-          return res.json([]);
-        }
-        const placeholders = authContext.facilityIds.map(() => "?").join(", ");
-        conditions.push(`i.location_id IN (${placeholders})`);
-        params.push(...authContext.facilityIds);
-      }
-
-      const query = `
-        SELECT i.*, l.name as location_name
-        FROM Inventory i
-        JOIN Locations l ON i.location_id = l.id
-        WHERE ${conditions.join(" AND ")}
-      `;
-      const items = db.prepare(query).all(...params);
-      res.json(items);
-    }
-  );
-
-  router.post(
-    "/api/inventory",
-    guards.requireAuth,
-    guards.requireTenant,
-    guards.requireCapability("inventory:write"),
-    validate({ body: createInventorySchema }),
-    guards.requireFacilityAccess({ bodyField: "location_id", required: true }),
-    (req, res) => {
-      const authContext = getAuthContext(res);
-      const {
-        location_id,
-        category,
-        item_name,
-        quantity,
-        unit,
-        brought_by,
-        low_stock_limit,
-        qr_data,
-      } = req.body;
-
-      const id = crypto.randomUUID();
-      db.prepare(
-        "INSERT INTO Inventory (id, organization_id, location_id, category, item_name, quantity, unit, updated_by, brought_by, low_stock_limit, qr_data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-      ).run(
-        id,
-        authContext.organizationId,
-        location_id,
-        category,
-        item_name,
-        quantity,
-        unit,
-        authContext.userId,
-        brought_by || null,
-        low_stock_limit ?? 10,
-        qr_data || null
-      );
-      res.json({ success: true, id });
-    }
-  );
-
-  router.put(
-    "/api/inventory/:id",
-    guards.requireAuth,
-    guards.requireTenant,
-    guards.requireCapability("inventory:write"),
-    validate({ params: idParamSchema, body: updateInventorySchema }),
-    (req, res) => {
-      const authContext = getAuthContext(res);
-      const { id } = req.params;
-      const { quantity } = req.body as { quantity: number };
-
-      const existing = db
-        .prepare("SELECT id, organization_id, location_id FROM Inventory WHERE id = ?")
-        .get(id) as
-        | { id: string; organization_id: string; location_id: string | null }
-        | undefined;
-
-      if (!existing) {
-        return res.status(404).json({ error: "Inventory item not found", code: "NOT_FOUND" });
-      }
-      if (existing.organization_id !== authContext.organizationId) {
-        return res.status(403).json({
-          error: "Access denied: inventory item belongs to a different organization.",
-          code: "FORBIDDEN_TENANT",
+        const items = inventoryService.listItems(authContext, {
+          category: query.category,
+          facilityId,
+          lowStockOnly: query.low_stock_only,
+          search: query.search,
         });
+        return res.json(items);
+      } catch (error) {
+        return handleInventoryError(res, error, "Failed to list inventory items.");
       }
-      if (existing.location_id) {
-        const facilityCheck = verifyFacilityAccess(db, authContext, existing.location_id);
-        if (!facilityCheck.ok) {
-          return res.status(facilityCheck.status).json({
-            error: facilityCheck.error,
-            code: facilityCheck.code,
-          });
-        }
-      }
-
-      db.prepare(
-        "UPDATE Inventory SET quantity = ?, updated_by = ?, last_updated = CURRENT_TIMESTAMP WHERE id = ? AND organization_id = ?"
-      ).run(quantity, authContext.userId, id, authContext.organizationId);
-      res.json({ success: true });
     }
   );
 
-  router.post(
-    "/api/inventory/transaction",
+  router.get(
+    "/api/inventory/low-stock",
     guards.requireAuth,
     guards.requireTenant,
-    guards.requireCapability("inventory:write"),
-    validate({ body: inventoryTransactionSchema }),
-    (req, res) => {
-      const authContext = getAuthContext(res);
-      const { client_id, use_case, type, items, image_url } = req.body as {
-        client_id?: string | null;
-        use_case?: string | null;
-        type: "IN" | "OUT" | "USE";
-        items: Array<{ id: string; quantity_change: number }>;
-        image_url?: string | null;
-      };
+    guards.requireCapability("inventory:read"),
+    validate({ query: inventoryListQuerySchema }),
+    (_req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const query = (res.locals.validatedQuery ?? {}) as InventoryListQuery;
+        const facilityId = query.location_id || query.facility_id || null;
 
-      if (client_id) {
-        const client = db
-          .prepare("SELECT id, organization_id FROM Clients WHERE id = ?")
-          .get(client_id) as { id: string; organization_id: string } | undefined;
-        if (!client) {
-          return res.status(404).json({ error: "Client not found", code: "NOT_FOUND" });
-        }
-        if (client.organization_id !== authContext.organizationId) {
-          return res.status(403).json({
-            error: "Access denied: client belongs to a different organization.",
-            code: "FORBIDDEN_TENANT",
-          });
-        }
+        const items = inventoryService.listItems(authContext, {
+          category: query.category,
+          facilityId,
+          lowStockOnly: true,
+          search: query.search,
+        });
+        return res.json(items);
+      } catch (error) {
+        return handleInventoryError(res, error, "Failed to list low-stock items.");
       }
-
-      let primaryLocationId: string | null = authContext.facilityId;
-
-      for (const item of items) {
-        const dbItem = db
-          .prepare("SELECT id, organization_id, location_id FROM Inventory WHERE id = ?")
-          .get(item.id) as
-          | { id: string; organization_id: string; location_id: string | null }
-          | undefined;
-
-        if (!dbItem) {
-          return res.status(404).json({
-            error: `Inventory item ${item.id} not found`,
-            code: "NOT_FOUND",
-          });
-        }
-        if (dbItem.organization_id !== authContext.organizationId) {
-          return res.status(403).json({
-            error: "Access denied: inventory item belongs to a different organization.",
-            code: "FORBIDDEN_TENANT",
-          });
-        }
-        if (dbItem.location_id) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, dbItem.location_id);
-          if (!facilityCheck.ok) {
-            return res.status(facilityCheck.status).json({
-              error: facilityCheck.error,
-              code: facilityCheck.code,
-            });
-          }
-          if (!primaryLocationId) {
-            primaryLocationId = dbItem.location_id;
-          }
-        }
-      }
-
-      const id = crypto.randomUUID();
-      const items_json = JSON.stringify(items);
-
-      db.transaction(() => {
-        db.prepare(
-          `
-          INSERT INTO Inventory_Transactions (id, organization_id, location_id, staff_id, client_id, use_case, type, items_json, image_url)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-        ).run(
-          id,
-          authContext.organizationId,
-          primaryLocationId,
-          authContext.userId,
-          client_id || null,
-          use_case || null,
-          type,
-          items_json,
-          image_url || null
-        );
-
-        for (const item of items) {
-          if (type === "OUT" || type === "USE") {
-            db.prepare(
-              "UPDATE Inventory SET quantity = quantity - ?, updated_by = ?, last_updated = CURRENT_TIMESTAMP WHERE id = ? AND organization_id = ?"
-            ).run(item.quantity_change, authContext.userId, item.id, authContext.organizationId);
-          } else if (type === "IN") {
-            db.prepare(
-              "UPDATE Inventory SET quantity = quantity + ?, updated_by = ?, last_updated = CURRENT_TIMESTAMP WHERE id = ? AND organization_id = ?"
-            ).run(item.quantity_change, authContext.userId, item.id, authContext.organizationId);
-          }
-        }
-      })();
-
-      res.json({ success: true, id });
     }
   );
 
@@ -271,28 +129,92 @@ export function createInventoryRouter(
     guards.requireAuth,
     guards.requireTenant,
     guards.requireCapability("inventory:read"),
+    validate({ query: inventoryTransactionsQuerySchema }),
     (_req, res) => {
-      const authContext = getAuthContext(res);
-      if (authContext.isOrgWide) {
-        const txs = db
-          .prepare(
-            "SELECT * FROM Inventory_Transactions WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100"
-          )
-          .all(authContext.organizationId);
-        return res.json(txs);
-      }
+      try {
+        const authContext = getAuthContext(res);
+        const query = (res.locals.validatedQuery ?? {}) as InventoryTransactionsQuery;
+        const facilityId = query.location_id || query.facility_id || null;
 
-      if (authContext.facilityIds.length === 0) {
-        return res.json([]);
+        const transactions = inventoryService.listTransactions(authContext, {
+          facilityId,
+          itemId: query.item_id ?? null,
+          type: query.type,
+          limit: query.limit,
+        });
+        return res.json(transactions);
+      } catch (error) {
+        return handleInventoryError(res, error, "Failed to list inventory transactions.");
       }
+    }
+  );
 
-      const placeholders = authContext.facilityIds.map(() => "?").join(", ");
-      const txs = db
-        .prepare(
-          `SELECT * FROM Inventory_Transactions WHERE organization_id = ? AND (location_id IS NULL OR location_id IN (${placeholders})) ORDER BY created_at DESC LIMIT 100`
-        )
-        .all(authContext.organizationId, ...authContext.facilityIds);
-      res.json(txs);
+  router.post(
+    "/api/inventory",
+    guards.requireAuth,
+    guards.requireTenant,
+    guards.requireCapability("inventory:write"),
+    validate({ body: createInventoryItemSchema }),
+    async (req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const body = req.body as CreateInventoryItemInput;
+        const facilityId = (body.location_id ?? body.facility_id)!;
+        const threshold = body.low_stock_limit ?? body.min_threshold ?? 10;
+
+        const created = await inventoryService.createItem(
+          authContext,
+          {
+            facilityId,
+            category: body.category,
+            itemName: body.item_name,
+            quantity: body.quantity,
+            unit: body.unit,
+            broughtBy: body.brought_by ?? null,
+            lowStockLimit: threshold,
+            qrData: body.qr_data ?? null,
+          },
+          resolveAuditService(req),
+          extractRequestAuditContext(req)
+        );
+
+        return res.json({ success: true, id: created.id, item: created });
+      } catch (error) {
+        return handleInventoryError(res, error, "Failed to create inventory item.");
+      }
+    }
+  );
+
+  router.post(
+    "/api/inventory/transaction",
+    guards.requireAuth,
+    guards.requireTenant,
+    guards.requireCapability("inventory:write"),
+    validate({ body: inventoryTransactionBodySchema }),
+    async (req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const body = req.body as InventoryTransactionBody;
+        const facilityId = body.location_id || body.facility_id || null;
+
+        const result = await inventoryService.recordTransaction(
+          authContext,
+          {
+            type: body.type,
+            items: body.items,
+            clientId: body.client_id ?? null,
+            useCase: body.use_case ?? null,
+            facilityId,
+            imageUrl: body.image_url ?? null,
+          },
+          resolveAuditService(req),
+          extractRequestAuditContext(req)
+        );
+
+        return res.json({ success: true, id: result.id, transaction: result });
+      } catch (error) {
+        return handleInventoryError(res, error, "Failed to record inventory transaction.");
+      }
     }
   );
 
@@ -302,40 +224,44 @@ export function createInventoryRouter(
     guards.requireAuth,
     guards.requireTenant,
     guards.requireCapability("inventory:write"),
-    validate({ body: inventoryVisionSchema }),
-    guards.requireFacilityAccess({ bodyField: "location_id", required: true }),
+    validate({ body: inventoryVisionBodySchema }),
     async (req, res) => {
       try {
         const authContext = getAuthContext(res);
+        const body = req.body as InventoryVisionBody;
+        const facilityId = (body.location_id ?? body.facility_id)!;
+
+        const facilityCheck = verifyFacilityAccess(db, authContext, facilityId);
+        if (!facilityCheck.ok) {
+          return res.status(facilityCheck.status ?? 403).json({
+            error: facilityCheck.error,
+            code: facilityCheck.code,
+          });
+        }
+
         const ai = getAiClient();
         if (!ai) {
-          return res
-            .status(503)
-            .json({ error: "AI service is not configured (GEMINI_API_KEY is unset)" });
+          return res.status(503).json({
+            error: "AI vision service is not configured. Use manual stock entry instead.",
+            code: "AI_UNAVAILABLE",
+            fallback: "manual",
+          });
         }
-        const { image_base64, location_id } = req.body as {
-          image_base64: string;
-          location_id: string;
-        };
 
-        const items = db
-          .prepare(
-            "SELECT item_name FROM Inventory WHERE location_id = ? AND organization_id = ?"
-          )
-          .all(location_id, authContext.organizationId) as Array<{ item_name: string }>;
-        const dynamicList = items.map((i) => i.item_name).join(", ");
+        const facilityItems = inventoryService.listItems(authContext, { facilityId });
+        const dynamicList = facilityItems.map((i) => i.item_name).join(", ");
 
         const prompt = `You are an inventory specialist. Compare this image to our Master List: [${dynamicList}]. Count the items in this pile. Return ONLY a JSON object: {"recognized": [{"name": "item_name", "qty": count}], "unknown": [{"description": "description"}]}. If an item is not in the list, mark as unknown.`;
 
         const response = await ai.models.generateContent({
-          model: "gemini-3.1-flash-preview",
+          model: getVisionModelName(),
           contents: [
             {
               role: "user",
               parts: [
                 {
                   inlineData: {
-                    data: image_base64.split(",")[1] || image_base64,
+                    data: body.image_base64.split(",")[1] || body.image_base64,
                     mimeType: "image/jpeg",
                   },
                 },
@@ -372,11 +298,63 @@ export function createInventoryRouter(
           },
         });
 
-        res.json(JSON.parse(response.text || "{}"));
+        let parsed: {
+          recognized?: Array<{ name?: string; qty?: number }>;
+          unknown?: Array<{ description?: string }>;
+        };
+        try {
+          parsed = JSON.parse(response.text || "{}") as typeof parsed;
+        } catch {
+          return res.status(502).json({
+            error: "AI vision returned an unreadable response. Please enter items manually.",
+            code: "AI_VISION_INVALID_RESPONSE",
+            fallback: "manual",
+          });
+        }
+
+        const recognized = (Array.isArray(parsed.recognized) ? parsed.recognized : [])
+          .filter((entry) => typeof entry?.name === "string" && entry.name.trim().length > 0)
+          .map((entry) => {
+            const name = entry.name!.trim();
+            const rawQty = Number(entry.qty ?? 1);
+            const qty = Number.isFinite(rawQty) && rawQty > 0 ? Math.round(rawQty) : 1;
+            const matchedItem = facilityItems.find(
+              (inv) => inv.item_name.trim().toLowerCase() === name.toLowerCase()
+            );
+            return {
+              name: matchedItem ? matchedItem.item_name : name,
+              qty,
+              item_id: matchedItem?.id ?? null,
+              current_quantity: matchedItem?.quantity ?? null,
+              unit: matchedItem?.unit ?? null,
+              matched: Boolean(matchedItem),
+            };
+          });
+
+        const unknown = (Array.isArray(parsed.unknown) ? parsed.unknown : [])
+          .filter(
+            (entry) => typeof entry?.description === "string" && entry.description.trim().length > 0
+          )
+          .map((entry) => ({ description: entry.description!.trim() }));
+
+        // Propose-only (DEC-08): never writes stock until a human reviews and submits /api/inventory/transaction
+        return res.json({
+          status: "proposal",
+          requires_confirmation: true,
+          location_id: facilityId,
+          facility_id: facilityId,
+          recognized,
+          unknown,
+        });
       } catch (error: unknown) {
         console.error("Vision API Error:", error);
-        res.status(500).json({
-          error: error instanceof Error ? error.message : "Failed to analyze image",
+        return res.status(503).json({
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to analyze image. Please enter items manually.",
+          code: "AI_VISION_FAILED",
+          fallback: "manual",
         });
       }
     }
@@ -388,35 +366,42 @@ export function createInventoryRouter(
     guards.requireAuth,
     guards.requireTenant,
     guards.requireCapability("inventory:write"),
-    async (_req, res) => {
+    validate({ body: inventoryReorderBodySchema }),
+    async (req, res) => {
       try {
         const authContext = getAuthContext(res);
+        const body = (req.body ?? {}) as InventoryReorderBody;
+        const facilityId = body.location_id || body.facility_id || null;
+
+        const scopedInventory = inventoryService.listItems(authContext, { facilityId });
+        const lowStockItems = scopedInventory.filter((item) => item.is_low_stock);
+
         const ai = getAiClient();
         if (!ai) {
-          return res
-            .status(503)
-            .json({ error: "AI service is not configured (GEMINI_API_KEY is unset)" });
+          return res.status(503).json({
+            error: "AI service is not configured (GEMINI_API_KEY is unset). Showing threshold-based alerts.",
+            code: "AI_UNAVAILABLE",
+            fallback: "threshold_alerts",
+            low_stock_items: lowStockItems,
+          });
         }
-        const txs = db
-          .prepare(
-            "SELECT * FROM Inventory_Transactions WHERE organization_id = ? AND created_at >= date('now', '-30 days')"
-          )
-          .all(authContext.organizationId);
-        const inventory = db
-          .prepare("SELECT * FROM Inventory WHERE organization_id = ?")
-          .all(authContext.organizationId);
+
+        const txs = inventoryService.listTransactions(authContext, {
+          facilityId,
+          limit: 200,
+        });
 
         const prompt = `
-        Analyze these transaction logs over the last 30 days and current inventory levels.
-        Identify any items that will run out soon based on their usage rate and current_stock.
-        Return ONLY a JSON array of alerts: [{"item_name": "name", "days_left": number, "message": "Based on current usage, you will run out of [item] in X days. Would you like to generate an order sheet?"}]
+        Analyze these recent transaction logs and current inventory levels.
+        Identify any items that will run out soon based on their usage rate and current quantity.
+        Return ONLY a JSON array of alerts: [{"item_name": "name", "days_left": number, "message": "Based on current usage, you will run out of [item] in X days."}]
 
-        Inventory: ${JSON.stringify(inventory)}
+        Inventory: ${JSON.stringify(scopedInventory)}
         Transactions: ${JSON.stringify(txs)}
       `;
 
         const response = await ai.models.generateContent({
-          model: "gemini-3.1-flash-preview",
+          model: getVisionModelName(),
           contents: prompt,
           config: {
             responseMimeType: "application/json",
@@ -434,12 +419,113 @@ export function createInventoryRouter(
           },
         });
 
-        res.json(JSON.parse(response.text || "[]"));
+        let alerts: unknown = [];
+        try {
+          alerts = JSON.parse(response.text || "[]");
+        } catch {
+          alerts = [];
+        }
+
+        return res.json(Array.isArray(alerts) ? alerts : []);
       } catch (error: unknown) {
+        if (error instanceof InventoryServiceError) {
+          return handleInventoryError(res, error, "Failed to analyze reorder intelligence.");
+        }
         console.error("Reorder Intelligence API Error:", error);
-        res.status(500).json({
-          error: error instanceof Error ? error.message : "Failed to analyze reorder intelligence",
+        return res.status(503).json({
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to analyze reorder intelligence",
+          code: "AI_REORDER_FAILED",
+          fallback: "threshold_alerts",
         });
+      }
+    }
+  );
+
+  router.get(
+    "/api/inventory/:id",
+    guards.requireAuth,
+    guards.requireTenant,
+    guards.requireCapability("inventory:read"),
+    validate({ params: inventoryIdParamSchema }),
+    (req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const item = inventoryService.getItemById(authContext, req.params.id);
+        return res.json(item);
+      } catch (error) {
+        return handleInventoryError(res, error, "Failed to fetch inventory item.");
+      }
+    }
+  );
+
+  const handleUpdateMetadata = async (req: Request, res: Response) => {
+    try {
+      const authContext = getAuthContext(res);
+      const body = req.body as UpdateInventoryItemInput;
+      const updated = await inventoryService.updateItemMetadata(
+        authContext,
+        req.params.id,
+        body,
+        resolveAuditService(req),
+        extractRequestAuditContext(req)
+      );
+      return res.json({ success: true, id: updated.id, item: updated });
+    } catch (error) {
+      return handleInventoryError(res, error, "Failed to update inventory item.");
+    }
+  };
+
+  router.put(
+    "/api/inventory/:id",
+    guards.requireAuth,
+    guards.requireTenant,
+    guards.requireCapability("inventory:write"),
+    validate({ params: inventoryIdParamSchema, body: updateInventoryItemSchema }),
+    handleUpdateMetadata
+  );
+
+  router.patch(
+    "/api/inventory/:id",
+    guards.requireAuth,
+    guards.requireTenant,
+    guards.requireCapability("inventory:write"),
+    validate({ params: inventoryIdParamSchema, body: updateInventoryItemSchema }),
+    handleUpdateMetadata
+  );
+
+  router.post(
+    "/api/inventory/:id/adjust",
+    guards.requireAuth,
+    guards.requireTenant,
+    guards.requireCapability("inventory:write"),
+    validate({ params: inventoryIdParamSchema, body: inventoryAdjustBodySchema }),
+    async (req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const body = req.body as InventoryAdjustBody;
+        const resolvedType: InventoryMovementType =
+          body.type ?? (body.delta > 0 ? "IN" : "OUT");
+        const quantityChange =
+          resolvedType === "ADJUST" ? body.delta : Math.abs(body.delta);
+
+        const result = await inventoryService.recordTransaction(
+          authContext,
+          {
+            type: resolvedType,
+            items: [{ id: req.params.id, quantity_change: quantityChange }],
+            clientId: body.client_id ?? null,
+            useCase: body.use_case ?? null,
+          },
+          resolveAuditService(req),
+          extractRequestAuditContext(req)
+        );
+
+        return res.json({ success: true, id: result.id, transaction: result });
+      } catch (error) {
+        return handleInventoryError(res, error, "Failed to adjust inventory quantity.");
       }
     }
   );
