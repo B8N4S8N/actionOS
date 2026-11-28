@@ -296,7 +296,7 @@ export function createAuthRouter(
           if (isBootstrapAdmin) {
             const hasAdmin = db
               .prepare(
-                "SELECT COUNT(*) as count FROM User_Access WHERE user_id = ? AND role_id = 'admin'"
+                "SELECT COUNT(*) as count FROM User_Access WHERE user_id = ? AND role_id IN ('admin', 'org_admin', 'super_admin')"
               )
               .get(user.id) as { count: number };
             if (hasAdmin.count === 0) {

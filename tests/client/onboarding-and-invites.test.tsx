@@ -30,6 +30,8 @@ vi.mock("@clerk/clerk-react", () => ({
     user: clerkMockState.user,
   }),
   useAuth: () => ({
+    isLoaded: clerkMockState.isLoaded,
+    isSignedIn: clerkMockState.isSignedIn,
     getToken: clerkMockState.getToken,
     sessionId: clerkMockState.sessionId,
     signOut: clerkMockState.signOut,
@@ -53,7 +55,9 @@ import AcceptInvite, {
   setPendingInviteToken,
 } from "../../src/pages/AcceptInvite";
 import InviteManager from "../../src/components/InviteManager";
+import ProtectedRoute from "../../src/components/ProtectedRoute";
 import RoleRouter from "../../src/components/RoleRouter";
+import { AuthProvider, useAuthSafe } from "../../src/contexts/AuthContext";
 
 describe("OnboardingWizard & HelpBalloon UX (DEC-15)", () => {
   beforeEach(() => {
@@ -157,6 +161,108 @@ describe("OnboardingWizard & HelpBalloon UX (DEC-15)", () => {
       "/api/onboarding/organization",
       expect.objectContaining({ method: "POST" })
     );
+  });
+
+  it("hydrates AuthProvider with org_admin access after onboarding and renders ProtectedRoute staff dashboard without a racing user-data wipe", async () => {
+    function DashboardProbe() {
+      const { organizationId, roles, hasCapability, isProvisioned } = useAuthSafe();
+      return (
+        <div>
+          <span data-testid="probe-provisioned">{String(isProvisioned)}</span>
+          <span data-testid="probe-org">{organizationId}</span>
+          <span data-testid="probe-roles">{roles.join(",")}</span>
+          <span data-testid="probe-org-manage">{String(hasCapability("org:manage"))}</span>
+        </div>
+      );
+    }
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/user-data") {
+        return new Response(
+          JSON.stringify({
+            error: "Your account is not authorized for this workspace yet.",
+            code: "ACCESS_NOT_PROVISIONED",
+            needsOnboarding: true,
+          }),
+          { status: 403, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/onboarding/organization") {
+        return new Response(
+          JSON.stringify({
+            id: "user_new_founder",
+            organization_id: "org-hydrated-1",
+            roles: ["org_admin"],
+            capabilities: ["org:manage", "facility:read", "incidents:read", "operations:read"],
+            facilities: [{ id: "fac-1", name: "Harbor House" }],
+            access: [
+              {
+                role_id: "org_admin",
+                role_name: "Organization Admin",
+                location_id: "fac-1",
+                location_name: "Harbor House",
+                organization_id: "org-hydrated-1",
+              },
+            ],
+            invitations: [],
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <AuthProvider>
+        <MemoryRouter initialEntries={["/onboarding"]}>
+          <Routes>
+            <Route path="/onboarding" element={<OnboardingWizard />} />
+            <Route
+              path="/dashboard"
+              element={
+                <ProtectedRoute staffOnly>
+                  <DashboardProbe />
+                </ProtectedRoute>
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </AuthProvider>
+    );
+
+    // Wait for initial mount /api/auth/user-data 403 to settle
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/auth/user-data",
+        expect.anything()
+      );
+    });
+
+    // Complete wizard
+    fireEvent.change(screen.getByRole("textbox", { name: /Organization Name/i }), {
+      target: { value: "Hydrated Org" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Continue/i }));
+    fireEvent.change(screen.getByRole("textbox", { name: /Facility \/ Site Name/i }), {
+      target: { value: "Harbor House" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Continue/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Continue/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Skip & Review/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Launch Workspace/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("probe-provisioned").textContent).toBe("true");
+    });
+    expect(screen.getByTestId("probe-org").textContent).toBe("org-hydrated-1");
+    expect(screen.getByTestId("probe-roles").textContent).toBe("org_admin");
+    expect(screen.getByTestId("probe-org-manage").textContent).toBe("true");
+
+    // Ensure OnboardingWizard did NOT fire a racing second /api/auth/user-data request after launch
+    const userDataCalls = fetchMock.mock.calls.filter((call) => call[0] === "/api/auth/user-data");
+    expect(userDataCalls).toHaveLength(1);
   });
 });
 

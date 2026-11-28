@@ -8,6 +8,7 @@ const optionalNullableString = (max = 500) =>
   z.string().trim().max(max).optional().nullable();
 
 export const INVITABLE_ROLE_IDS = [
+  "org_admin",
   "admin",
   "director",
   "case_manager",

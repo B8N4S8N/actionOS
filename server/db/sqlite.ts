@@ -30,7 +30,8 @@ export const CORE_WORKSPACE_MODULE_KEYS = [
 
 export type WorkspaceModuleKey = (typeof CORE_WORKSPACE_MODULE_KEYS)[number];
 
-const DEFAULT_ROLES = [
+export const DEFAULT_ROLES = [
+  { id: "org_admin", name: "Organization Admin", description: "Full organization administrator", is_meta: 1 },
   { id: "admin", name: "Super Admin", description: "Full organization administrator", is_meta: 1 },
   { id: "director", name: "Director", description: "Program and operations director", is_meta: 1 },
   { id: "case_manager", name: "Case Manager", description: "Client casework and care plans", is_meta: 0 },
@@ -39,6 +40,15 @@ const DEFAULT_ROLES = [
   { id: "outreach", name: "Outreach Worker", description: "Field outreach and intake logging", is_meta: 0 },
   { id: "resident", name: "Resident", description: "Resident self-service portal access only", is_meta: 0 },
 ] as const;
+
+export function ensureSystemRoles(db: Database.Database): void {
+  const insertRole = db.prepare(
+    "INSERT OR IGNORE INTO Roles (id, name, description, is_meta) VALUES (?, ?, ?, ?)"
+  );
+  for (const role of DEFAULT_ROLES) {
+    insertRole.run(role.id, role.name, role.description, role.is_meta);
+  }
+}
 
 function ensureColumn(db: Database.Database, table: string, columnDef: string): void {
   try {
@@ -116,6 +126,7 @@ export function initDatabase(
     organization_type TEXT,
     timezone TEXT NOT NULL DEFAULT 'UTC',
     settings_json TEXT NOT NULL DEFAULT '{}',
+    created_by TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
@@ -436,6 +447,7 @@ export function initDatabase(
   for (const col of auditCols) {
     ensureColumn(db, "Audit_Logs", col);
   }
+  ensureColumn(db, "Organizations", "created_by TEXT");
 
   // Enforce append-only immutability on SQLite Audit_Logs matching PostgreSQL
   db.exec(`
@@ -452,6 +464,10 @@ export function initDatabase(
   END;
   `);
 
+  // System role definitions are required for onboarding, invitations, and RBAC
+  // regardless of whether starter tenant/facility seed data is enabled.
+  ensureSystemRoles(db);
+
   if (seedDefaults) {
     db.prepare(
       "INSERT OR IGNORE INTO Organizations (id, name, slug, status, plan_tier, subscription_status) VALUES (?, ?, ?, ?, ?, ?)"
@@ -462,13 +478,6 @@ export function initDatabase(
     );
     for (const moduleKey of CORE_WORKSPACE_MODULE_KEYS) {
       insertEntitlement.run(`ent-${DEFAULT_ORG_ID}-${moduleKey}`, DEFAULT_ORG_ID, moduleKey);
-    }
-
-    const insertRole = db.prepare(
-      "INSERT OR IGNORE INTO Roles (id, name, description, is_meta) VALUES (?, ?, ?, ?)"
-    );
-    for (const role of DEFAULT_ROLES) {
-      insertRole.run(role.id, role.name, role.description, role.is_meta);
     }
 
     const locationCount = db

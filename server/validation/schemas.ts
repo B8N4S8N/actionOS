@@ -26,6 +26,7 @@ export const authSyncBodySchema = z
 // ============================================================================
 
 const roleIdEnum = z.enum([
+  "org_admin",
   "admin",
   "director",
   "case_manager",

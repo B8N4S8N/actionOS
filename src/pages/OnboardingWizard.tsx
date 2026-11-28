@@ -134,7 +134,7 @@ const TIMEZONES = [
 ];
 
 const INVITE_ROLES = [
-  { id: "admin", label: "Organization Admin", hint: "Full workspace, billing & user control" },
+  { id: "org_admin", label: "Organization Admin", hint: "Full workspace, billing & user control" },
   { id: "director", label: "Director", hint: "Cross-site oversight & staff management" },
   { id: "case_manager", label: "Case Manager", hint: "Client records, notes & room assignments" },
   { id: "facilities", label: "Facilities Manager", hint: "Rooms, inventory & maintenance" },
@@ -325,8 +325,21 @@ export default function OnboardingWizard() {
       }
 
       const hydrated = data as SyncedUserPayload & { invitations?: CreatedInviteResult[] };
+      const hydratedRoles =
+        Array.isArray(hydrated.roles) && hydrated.roles.length > 0
+          ? hydrated.roles
+          : Array.isArray(hydrated.access)
+            ? hydrated.access.map((a) => a.role_id).filter(Boolean)
+            : [];
+
+      if (!hydrated.organization_id || hydratedRoles.length === 0) {
+        setSubmitError(
+          "Your workspace was created, but administrator permissions were not hydrated. Please refresh and try again."
+        );
+        return;
+      }
+
       applySyncedUser(hydrated);
-      void refreshUserData();
 
       const createdInvites = Array.isArray(hydrated.invitations) ? hydrated.invitations : [];
       if (createdInvites.length > 0) {

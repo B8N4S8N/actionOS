@@ -52,6 +52,7 @@ const INVITABLE_ROLES = [
   { id: "outreach", label: "Outreach Worker" },
   { id: "hr", label: "HR Manager" },
   { id: "director", label: "Director" },
+  { id: "org_admin", label: "Organization Admin" },
   { id: "admin", label: "Super Admin" },
   { id: "resident", label: "Resident / Client" },
 ];

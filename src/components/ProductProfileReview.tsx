@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Barcode,
@@ -233,8 +233,13 @@ export default function ProductProfileReview({
   );
   const [broughtBy, setBroughtBy] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
+  const isInitialMountRef = useRef(true);
 
   useEffect(() => {
+    if (isInitialMountRef.current) {
+      isInitialMountRef.current = false;
+      return;
+    }
     setProfiles(
       initialProfiles.length > 0
         ? initialProfiles.map((p) =>
