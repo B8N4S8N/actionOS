@@ -4,17 +4,57 @@ import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
-import { clerkMiddleware, requireAuth } from "@clerk/express";
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const projectRoot =
+  path.basename(__dirname) === "dist-server"
+    ? path.resolve(__dirname, "..")
+    : __dirname;
 
-const db = new Database("actionos.db");
+interface UserAccessSummaryRow {
+  user_id: string;
+  site_id: string;
+  role_id: string;
+  role_name: string;
+}
 
-// Initialize DB schema
-db.exec(`
+interface TotalRow {
+  total: number;
+}
+
+interface OccupiedRow {
+  occupied: number;
+}
+
+export interface CreateAppOptions {
+  dbPath?: string;
+  enableVite?: boolean;
+  serveStatic?: boolean;
+}
+
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedAiApiKey: string | undefined;
+
+export function getAiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    return null;
+  }
+  if (!cachedAiClient || cachedAiApiKey !== apiKey) {
+    cachedAiClient = new GoogleGenAI({ apiKey });
+    cachedAiApiKey = apiKey;
+  }
+  return cachedAiClient;
+}
+
+export function initDatabase(dbPath = process.env.ACTIONOS_DB_PATH || "actionos.db"): Database.Database {
+  const db = new Database(dbPath);
+
+  // Initialize DB schema
+  db.exec(`
   CREATE TABLE IF NOT EXISTS Locations (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -219,36 +259,36 @@ db.exec(`
   );
 `);
 
-try {
-  db.exec("ALTER TABLE Inventory ADD COLUMN brought_by TEXT");
-} catch (e) {
-  // Column might already exist
-}
-
-try {
-  db.exec("ALTER TABLE Inventory ADD COLUMN low_stock_limit INTEGER DEFAULT 10");
-} catch (e) {}
-
-try {
-  db.exec("ALTER TABLE Inventory ADD COLUMN qr_data TEXT");
-} catch (e) {}
-
-try {
-  const newCols = [
-    "dob TEXT", "gender TEXT", "identity TEXT", "phone TEXT", "email TEXT",
-    "medical_issues TEXT", "addictions TEXT", "medications TEXT", "hmis_id TEXT",
-    "roi_status TEXT DEFAULT 'None'", "roi_url TEXT", "tags TEXT"
-  ];
-  for (const col of newCols) {
-    try { db.exec(`ALTER TABLE Clients ADD COLUMN ${col}`); } catch (e) {}
+  try {
+    db.exec("ALTER TABLE Inventory ADD COLUMN brought_by TEXT");
+  } catch {
+    // Column might already exist
   }
-} catch (e) {}
 
-try {
-  db.prepare("INSERT INTO Roles (id, name, is_meta) VALUES (?, ?, ?)").run('outreach', 'Outreach Worker', 0);
-} catch (e) {
-  // Role might already exist
-}
+  try {
+    db.exec("ALTER TABLE Inventory ADD COLUMN low_stock_limit INTEGER DEFAULT 10");
+  } catch {}
+
+  try {
+    db.exec("ALTER TABLE Inventory ADD COLUMN qr_data TEXT");
+  } catch {}
+
+  try {
+    const newCols = [
+      "dob TEXT", "gender TEXT", "identity TEXT", "phone TEXT", "email TEXT",
+      "medical_issues TEXT", "addictions TEXT", "medications TEXT", "hmis_id TEXT",
+      "roi_status TEXT DEFAULT 'None'", "roi_url TEXT", "tags TEXT"
+    ];
+    for (const col of newCols) {
+      try { db.exec(`ALTER TABLE Clients ADD COLUMN ${col}`); } catch {}
+    }
+  } catch {}
+
+  try {
+    db.prepare("INSERT INTO Roles (id, name, is_meta) VALUES (?, ?, ?)").run('outreach', 'Outreach Worker', 0);
+  } catch {
+    // Role might already exist
+  }
 
 // Seed initial data
 const locationCount = db.prepare("SELECT COUNT(*) as count FROM Locations").get() as { count: number };
@@ -281,11 +321,13 @@ if (locationCount.count === 0) {
   );
 }
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  return db;
+}
 
-async function startServer() {
+export async function createApp(options: CreateAppOptions = {}): Promise<express.Express> {
+  const db = initDatabase(options.dbPath);
   const app = express();
-  const PORT = 3000;
+  app.locals.db = db;
 
   app.use(express.json({ limit: '50mb' }));
   
@@ -307,9 +349,9 @@ async function startServer() {
   // Sync user from Clerk to local DB
   app.post("/api/auth/sync", (req, res) => {
     try {
-      let { id, email, firstName, lastName } = req.body;
-      firstName = firstName || null;
-      lastName = lastName || null;
+      const { id, email } = req.body;
+      const firstName = req.body.firstName || null;
+      const lastName = req.body.lastName || null;
       console.log(`[Sync] Attempting sync for ${email} (${id})`);
       
       if (!id || !email) {
@@ -441,7 +483,7 @@ async function startServer() {
       );
       logAction(id, "USER_CREATED_BY_ADMIN", `User ${email} created with role ${role_id}`);
       res.json({ success: true, id });
-    } catch (e) {
+    } catch {
       res.status(500).json({ error: "Failed to create user" });
     }
   });
@@ -533,6 +575,10 @@ async function startServer() {
 
   app.post("/api/inventory/vision", async (req, res) => {
     try {
+      const ai = getAiClient();
+      if (!ai) {
+        return res.status(503).json({ error: "AI service is not configured (GEMINI_API_KEY is unset)" });
+      }
       const { image_base64, location_id } = req.body;
       
       // Get dynamic list of items
@@ -586,7 +632,7 @@ async function startServer() {
         }
       });
       
-      res.json(JSON.parse(response.text));
+      res.json(JSON.parse(response.text || "{}"));
     } catch (error: any) {
       console.error("Vision API Error:", error);
       res.status(500).json({ error: error.message });
@@ -595,6 +641,10 @@ async function startServer() {
 
   app.post("/api/inventory/reorder-intelligence", async (req, res) => {
     try {
+      const ai = getAiClient();
+      if (!ai) {
+        return res.status(503).json({ error: "AI service is not configured (GEMINI_API_KEY is unset)" });
+      }
       const txs = db.prepare("SELECT * FROM Inventory_Transactions WHERE created_at >= date('now', '-30 days')").all();
       const inventory = db.prepare("SELECT * FROM Inventory").all();
       
@@ -626,7 +676,7 @@ async function startServer() {
         }
       });
       
-      res.json(JSON.parse(response.text));
+      res.json(JSON.parse(response.text || "[]"));
     } catch (error: any) {
       console.error("Reorder Intelligence API Error:", error);
       res.status(500).json({ error: error.message });
@@ -681,6 +731,10 @@ async function startServer() {
   app.post("/api/outreach/ai-log", async (req, res) => {
     const { note, user_id, location_desc } = req.body;
     try {
+      const ai = getAiClient();
+      if (!ai) {
+        return res.status(503).json({ error: "AI service is not configured (GEMINI_API_KEY is unset)" });
+      }
       const prompt = `
         You are an AI assistant for a homeless outreach team.
         Extract the following information from the outreach interaction note.
@@ -721,7 +775,7 @@ async function startServer() {
         }
       });
 
-      const extracted = JSON.parse(response.text);
+      const extracted = JSON.parse(response.text || "{}");
       
       let client_id = null;
       if (extracted.firstName) {
@@ -856,23 +910,26 @@ async function startServer() {
       id, client_id, author_id, note
     );
 
-    // Auto-summarize using Gemini
-    try {
-      const client = db.prepare("SELECT * FROM Clients WHERE id = ?").get(client_id) as any;
-      const allNotes = db.prepare("SELECT note FROM Case_Notes WHERE client_id = ? ORDER BY created_at ASC").all(client_id) as any[];
-      const notesText = allNotes.map((n: any) => n.note).join("\n");
-      
-      const prompt = `Summarize the following case notes for client ${client.firstName} ${client.lastName}. Keep it concise, professional, and highlight key needs or progress:\n\n${notesText}`;
-      
-      const response = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: prompt
-      });
-      
-      const newSummary = response.text;
-      db.prepare("UPDATE Clients SET summary = ? WHERE id = ?").run(newSummary, client_id);
-    } catch (e) {
-      console.error("Failed to generate summary:", e);
+    // Auto-summarize using Gemini when configured
+    const ai = getAiClient();
+    if (ai) {
+      try {
+        const client = db.prepare("SELECT * FROM Clients WHERE id = ?").get(client_id) as any;
+        const allNotes = db.prepare("SELECT note FROM Case_Notes WHERE client_id = ? ORDER BY created_at ASC").all(client_id) as any[];
+        const notesText = allNotes.map((n: any) => n.note).join("\n");
+        
+        const prompt = `Summarize the following case notes for client ${client.firstName} ${client.lastName}. Keep it concise, professional, and highlight key needs or progress:\n\n${notesText}`;
+        
+        const response = await ai.models.generateContent({
+          model: "gemini-3-flash-preview",
+          contents: prompt
+        });
+        
+        const newSummary = response.text;
+        db.prepare("UPDATE Clients SET summary = ? WHERE id = ?").run(newSummary, client_id);
+      } catch (e) {
+        console.error("Failed to generate summary:", e);
+      }
     }
 
     res.json({ success: true, id });
@@ -930,9 +987,9 @@ async function startServer() {
   // Get user data for auth context
   app.get("/api/auth/user-data", (req, res) => {
     try {
-      const { clerk_id } = req.query;
+      const clerkId = typeof req.query.clerk_id === "string" ? req.query.clerk_id : undefined;
       
-      if (!clerk_id) {
+      if (!clerkId) {
         return res.status(400).json({ error: "clerk_id is required" });
       }
 
@@ -947,7 +1004,7 @@ async function startServer() {
         JOIN Roles r ON ua.role_id = r.id
         WHERE ua.user_id = ?
         LIMIT 1
-      `).get(clerk_id);
+      `).get(clerkId) as UserAccessSummaryRow | undefined;
 
       if (!userData) {
         return res.status(404).json({ error: "User not found" });
@@ -968,6 +1025,10 @@ async function startServer() {
   // Action Button - Process via Gemini Flash and Pro
   app.post("/api/action", async (req, res) => {
     try {
+      const ai = getAiClient();
+      if (!ai) {
+        return res.status(503).json({ error: "AI service is not configured (GEMINI_API_KEY is unset)" });
+      }
       const { text, imageBase64, user_id, site_id } = req.body;
       
       const parts: any[] = [];
@@ -1052,13 +1113,14 @@ async function startServer() {
   // GET /api/logs - Recent activity logs
   app.get("/api/logs", (req, res) => {
     try {
-      const { site_id, limit = 50 } = req.query;
+      const { site_id, limit = "50" } = req.query;
+      const numericLimit = Number(limit);
       let query = "SELECT * FROM Logs ORDER BY created_at DESC LIMIT ?";
-      let params = [Number(limit)];
+      let params: (string | number)[] = [numericLimit];
       
-      if (site_id) {
+      if (typeof site_id === "string" && site_id.length > 0) {
         query = "SELECT * FROM Logs WHERE site_id = ? ORDER BY created_at DESC LIMIT ?";
-        params = [site_id, Number(limit)];
+        params = [site_id, numericLimit];
       }
       
       const logs = db.prepare(query).all(...params);
@@ -1073,8 +1135,8 @@ async function startServer() {
   app.get("/api/tasks", (req, res) => {
     try {
       const { site_id, status, assigned_to_role, limit = 50 } = req.query;
-      let conditions = [];
-      let params = [];
+      const conditions: string[] = [];
+      const params: unknown[] = [];
       
       if (site_id) {
         conditions.push("site_id = ?");
@@ -1108,8 +1170,8 @@ async function startServer() {
   app.get("/api/incidents", (req, res) => {
     try {
       const { site_id, status, limit = 50 } = req.query;
-      let conditions = [];
-      let params = [];
+      const conditions: string[] = [];
+      const params: unknown[] = [];
       
       if (site_id) {
         conditions.push("site_id = ?");
@@ -1138,17 +1200,22 @@ async function startServer() {
   // GET /api/occupancy - Bed occupancy stats
   app.get("/api/occupancy", (req, res) => {
     try {
-      const { site_id = "loc1" } = req.query;
+      const siteId =
+        typeof req.query.site_id === "string" && req.query.site_id.length > 0
+          ? req.query.site_id
+          : "loc1";
       
       // Get total rooms/capacity
-      const roomsResult = db.prepare("SELECT COUNT(*) as total FROM Rooms WHERE location_id = ?").get(site_id);
-      const totalRooms = roomsResult?.total || 0;
+      const roomsResult = db
+        .prepare("SELECT COUNT(*) as total FROM Rooms WHERE location_id = ?")
+        .get(siteId) as TotalRow | undefined;
+      const totalRooms = roomsResult?.total ?? 0;
       
       // Get occupied beds (active roster entries without checkout)
       const occupiedResult = db.prepare(
         "SELECT COUNT(*) as occupied FROM Client_Roster WHERE location_id = ? AND check_out_date IS NULL"
-      ).get(site_id);
-      const occupied = occupiedResult?.occupied || 0;
+      ).get(siteId) as OccupiedRow | undefined;
+      const occupied = occupiedResult?.occupied ?? 0;
       
       // Calculate available
       const available = Math.max(0, totalRooms - occupied);
@@ -1157,7 +1224,7 @@ async function startServer() {
         total: totalRooms,
         occupied: occupied,
         available: available,
-        site_id: site_id
+        site_id: siteId
       });
     } catch (error) {
       console.error("GET /api/occupancy error:", error);
@@ -1165,8 +1232,13 @@ async function startServer() {
     }
   });
 
+  const isTest = process.env.NODE_ENV === "test";
+  const isProduction = process.env.NODE_ENV === "production";
+  const shouldEnableVite = options.enableVite ?? (!isProduction && !isTest);
+  const shouldServeStatic = options.serveStatic ?? isProduction;
+
   // Vite middleware for development
-  if (process.env.NODE_ENV !== "production") {
+  if (shouldEnableVite) {
     try {
       // Dynamically import Vite to avoid Windows ESM path issues
       const { createServer: createViteServer } = await import("vite");
@@ -1174,7 +1246,7 @@ async function startServer() {
       const vite = await createViteServer({
         server: { middlewareMode: true },
         appType: "spa",
-        root: __dirname,
+        root: projectRoot,
         configFile: false, // Don't auto-load config file to avoid Windows path issues
         plugins: [
           (await import('@vitejs/plugin-react')).default(),
@@ -1182,7 +1254,7 @@ async function startServer() {
         ],
         resolve: {
           alias: {
-            '@': path.resolve(__dirname, '.'),
+            '@': path.resolve(projectRoot, '.'),
           },
         },
         define: {
@@ -1192,22 +1264,36 @@ async function startServer() {
       app.use(vite.middlewares);
       console.log("✓ Vite development server middleware loaded");
     } catch (error) {
-      console.error("⚠ Failed to load Vite middleware:", error.message);
+      const message = error instanceof Error ? error.message : String(error);
+      console.error("⚠ Failed to load Vite middleware:", message);
       console.log("ℹ Running in API-only mode. Frontend must be built separately.");
       console.log("ℹ To run frontend separately: npx vite");
       // Fallback: serve static files if they exist
-      app.use(express.static(path.join(__dirname, "dist")));
+      app.use(express.static(path.join(projectRoot, "dist")));
     }
-  } else {
-    app.use(express.static(path.join(__dirname, "dist")));
-    app.get("*", (req, res) => {
-      res.sendFile(path.join(__dirname, "dist", "index.html"));
+  } else if (shouldServeStatic) {
+    app.use(express.static(path.join(projectRoot, "dist")));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(projectRoot, "dist", "index.html"));
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+  return app;
+}
+
+export async function startServer(port = Number(process.env.PORT) || 3000) {
+  const app = await createApp();
+  return app.listen(port, "0.0.0.0", () => {
+    console.log(`Server running on http://localhost:${port}`);
   });
 }
 
-startServer();
+const isDirectRun = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return path.resolve(entry) === path.resolve(__filename);
+})();
+
+if (isDirectRun && process.env.NODE_ENV !== "test") {
+  void startServer();
+}
