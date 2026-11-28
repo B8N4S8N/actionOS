@@ -16,6 +16,7 @@ describe("Serverless initialization and /api/auth/sync", () => {
   const originalVercel = process.env.VERCEL;
   const originalVercelEnv = process.env.VERCEL_ENV;
   const originalDbPath = process.env.ACTIONOS_DB_PATH;
+  const originalBootstrapAdmins = process.env.BOOTSTRAP_ADMIN_EMAILS;
   const openDatabases: Database.Database[] = [];
   const tempDirs: string[] = [];
 
@@ -23,6 +24,7 @@ describe("Serverless initialization and /api/auth/sync", () => {
     delete process.env.VERCEL;
     delete process.env.VERCEL_ENV;
     delete process.env.ACTIONOS_DB_PATH;
+    delete process.env.BOOTSTRAP_ADMIN_EMAILS;
     resetServerlessApp();
   });
 
@@ -46,6 +48,9 @@ describe("Serverless initialization and /api/auth/sync", () => {
 
     if (originalDbPath === undefined) delete process.env.ACTIONOS_DB_PATH;
     else process.env.ACTIONOS_DB_PATH = originalDbPath;
+
+    if (originalBootstrapAdmins === undefined) delete process.env.BOOTSTRAP_ADMIN_EMAILS;
+    else process.env.BOOTSTRAP_ADMIN_EMAILS = originalBootstrapAdmins;
   });
 
   it("defaults SQLite path to os.tmpdir() when running on Vercel", () => {
@@ -81,11 +86,12 @@ describe("Serverless initialization and /api/auth/sync", () => {
     expect(row.count).toBeGreaterThan(0);
   });
 
-  it("serves /api/health and /api/auth/sync through the default serverless handler", async () => {
+  it("serves /api/health and /api/auth/sync through the default serverless handler with BOOTSTRAP_ADMIN_EMAILS", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "actionos-serverless-"));
     tempDirs.push(tempDir);
     process.env.VERCEL = "1";
     process.env.ACTIONOS_DB_PATH = path.join(tempDir, "actionos.db");
+    process.env.BOOTSTRAP_ADMIN_EMAILS = "rykwonfeezy@gmail.com";
 
     const server = http.createServer((req, res) => {
       void handler(req, res);
@@ -107,9 +113,7 @@ describe("Serverless initialization and /api/auth/sync", () => {
     expect(syncRes.status).toBe(200);
     expect(syncRes.body.email).toBe("rykwonfeezy@gmail.com");
     expect(syncRes.body.access).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ role_id: "admin" }),
-      ])
+      expect.arrayContaining([expect.objectContaining({ role_id: "admin" })])
     );
 
     // Re-syncing with different email casing should succeed idempotently without a 500
@@ -124,13 +128,11 @@ describe("Serverless initialization and /api/auth/sync", () => {
 
     expect(resyncRes.status).toBe(200);
     expect(resyncRes.body.access).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ role_id: "admin" }),
-      ])
+      expect.arrayContaining([expect.objectContaining({ role_id: "admin" })])
     );
   });
 
-  it("returns structured 403 for unknown emails instead of crashing with 500", async () => {
+  it("returns structured 403 ACCESS_NOT_PROVISIONED for unprovisioned emails instead of crashing with 500", async () => {
     const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
     openDatabases.push(app.locals.db as Database.Database);
 
@@ -157,17 +159,26 @@ describe("Serverless initialization and /api/auth/sync", () => {
     expect(res.body.code).toBe("MISSING_USER_DATA");
   });
 
-  it("replaces seeded placeholder user ID cleanly on first sync", async () => {
+  it("replaces placeholder user ID cleanly on first sync while preserving access", async () => {
     const app = await createApp({ dbPath: ":memory:", enableVite: false, serveStatic: false });
-    openDatabases.push(app.locals.db as Database.Database);
+    const db = app.locals.db as Database.Database;
+    openDatabases.push(db);
+
+    // Seed a placeholder admin record (DEC-12: no hardcoded personal emails in boot)
+    db.prepare(
+      "INSERT INTO Users (id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?)"
+    ).run("super_admin_placeholder", "admin.placeholder@example.org", "Admin", "User", "Active");
+    db.prepare(
+      "INSERT INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)"
+    ).run("super_admin_placeholder", "admin", "loc1");
 
     const res = await request(app)
       .post("/api/auth/sync")
       .send({
         id: "user_clerk_placeholder_replaced",
-        email: "ryan.fortin@mwvcaa.org",
-        firstName: "Ryan",
-        lastName: "Fortin",
+        email: "admin.placeholder@example.org",
+        firstName: "Admin",
+        lastName: "User",
       });
 
     expect(res.status).toBe(200);
