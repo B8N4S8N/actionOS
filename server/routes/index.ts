@@ -16,6 +16,7 @@ import { createInvitationsRouter } from "./invitations.js";
 import { createOnboardingRouter } from "./onboarding.js";
 import { createOperationsRouter } from "./operations.js";
 import { createOutreachRouter } from "./outreach.js";
+import { createPortalRouter } from "./portal.js";
 
 export interface RouteDependencies {
   db: Database.Database;
@@ -56,4 +57,5 @@ export function registerRoutes(app: express.Express, deps: RouteDependencies): v
   app.use(createHmisRouter(deps.db, deps.guards));
   app.use(createIncidentsRouter(deps.db, deps.guards));
   app.use(createOperationsRouter(deps.db, deps.guards, deps.rateLimiters));
+  app.use(createPortalRouter(deps.db, deps.auditService, deps.guards));
 }
