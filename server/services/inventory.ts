@@ -9,6 +9,34 @@ import type { AuditService } from "./audit.js";
 
 export type InventoryMovementType = "IN" | "OUT" | "USE" | "ADJUST";
 
+export type InventoryProfileSource = "manual" | "ai_camera" | "ai_upload" | "ai_enriched";
+
+const INVENTORY_PROFILE_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
+  { name: "brand", definition: "brand TEXT" },
+  { name: "sku_upc", definition: "sku_upc TEXT" },
+  { name: "unit_size", definition: "unit_size TEXT" },
+  { name: "storage_notes", definition: "storage_notes TEXT" },
+  { name: "description", definition: "description TEXT" },
+  { name: "tags_json", definition: "tags_json TEXT DEFAULT '[]'" },
+  { name: "profile_source", definition: "profile_source TEXT DEFAULT 'manual'" },
+];
+
+/**
+ * Safely and idempotently adds rich product profile metadata columns to the
+ * SQLite Inventory table by inspecting PRAGMA table_info before ALTER TABLE.
+ */
+export function ensureInventoryProfileColumns(db: Database.Database): void {
+  const columns = db
+    .prepare("PRAGMA table_info('Inventory')")
+    .all() as Array<{ name: string }>;
+  const existing = new Set(columns.map((c) => c.name));
+  for (const col of INVENTORY_PROFILE_COLUMNS) {
+    if (!existing.has(col.name)) {
+      db.exec(`ALTER TABLE Inventory ADD COLUMN ${col.definition}`);
+    }
+  }
+}
+
 export interface InventoryItemRecord {
   id: string;
   organization_id: string;
@@ -24,6 +52,13 @@ export interface InventoryItemRecord {
   is_low_stock: boolean;
   qr_data: string | null;
   brought_by: string | null;
+  brand: string | null;
+  sku_upc: string | null;
+  unit_size: string | null;
+  storage_notes: string | null;
+  description: string | null;
+  tags: string[];
+  profile_source: InventoryProfileSource;
   last_updated: string | null;
   updated_by: string | null;
 }
@@ -89,6 +124,13 @@ interface RawInventoryRow {
   low_stock_limit: number | null;
   qr_data: string | null;
   brought_by: string | null;
+  brand?: string | null;
+  sku_upc?: string | null;
+  unit_size?: string | null;
+  storage_notes?: string | null;
+  description?: string | null;
+  tags_json?: string | null;
+  profile_source?: string | null;
   last_updated: string | null;
   updated_by: string | null;
 }
@@ -124,6 +166,45 @@ function resolveThreshold(row: {
   return 10;
 }
 
+function parseTagsJson(raw?: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((entry): entry is string => typeof entry === "string")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function normalizeTags(tags?: string[] | null): string[] {
+  if (!Array.isArray(tags)) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const tag of tags) {
+    if (typeof tag !== "string") continue;
+    const trimmed = tag.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      normalized.push(trimmed.slice(0, 50));
+    }
+    if (normalized.length >= 15) break;
+  }
+  return normalized;
+}
+
+function normalizeProfileSource(raw?: string | null): InventoryProfileSource {
+  if (raw === "ai_camera" || raw === "ai_upload" || raw === "ai_enriched" || raw === "manual") {
+    return raw;
+  }
+  return "manual";
+}
+
 function mapInventoryRow(row: RawInventoryRow): InventoryItemRecord {
   const threshold = resolveThreshold(row);
   const quantity = Number(row.quantity ?? 0);
@@ -142,6 +223,13 @@ function mapInventoryRow(row: RawInventoryRow): InventoryItemRecord {
     is_low_stock: quantity <= threshold,
     qr_data: row.qr_data ?? null,
     brought_by: row.brought_by ?? null,
+    brand: row.brand ?? null,
+    sku_upc: row.sku_upc ?? null,
+    unit_size: row.unit_size ?? null,
+    storage_notes: row.storage_notes ?? null,
+    description: row.description ?? null,
+    tags: parseTagsJson(row.tags_json),
+    profile_source: normalizeProfileSource(row.profile_source),
     last_updated: row.last_updated ?? null,
     updated_by: row.updated_by ?? null,
   };
@@ -234,6 +322,13 @@ export interface CreateItemInput {
   broughtBy?: string | null;
   lowStockLimit: number;
   qrData?: string | null;
+  brand?: string | null;
+  skuUpc?: string | null;
+  unitSize?: string | null;
+  storageNotes?: string | null;
+  description?: string | null;
+  tags?: string[];
+  profileSource?: InventoryProfileSource;
 }
 
 export interface UpdateItemMetadataInput {
@@ -244,7 +339,53 @@ export interface UpdateItemMetadataInput {
   low_stock_limit?: number;
   min_threshold?: number;
   qr_data?: string | null;
+  brand?: string | null;
+  sku_upc?: string | null;
+  unit_size?: string | null;
+  storage_notes?: string | null;
+  description?: string | null;
+  tags?: string[];
+  profile_source?: InventoryProfileSource;
   quantity?: unknown;
+}
+
+export interface CommitProductProfileEntry {
+  action?: "create_new" | "restock_existing";
+  matched_item_id?: string | null;
+  enrich_existing?: boolean;
+  name: string;
+  brand?: string | null;
+  category?: string;
+  sku_upc?: string | null;
+  unit?: string;
+  unit_size?: string | null;
+  suggested_min_threshold?: number;
+  low_stock_limit?: number;
+  storage_notes?: string | null;
+  description?: string | null;
+  tags?: string[];
+  quantity: number;
+  qr_data?: string | null;
+  brought_by?: string | null;
+  profile_source?: InventoryProfileSource;
+  agent_reasoning?: string | null;
+}
+
+export interface CommitProductProfilesInput {
+  facilityId: string;
+  useCase?: string | null;
+  broughtBy?: string | null;
+  source?: "ai_camera" | "ai_upload" | "manual";
+  profiles: CommitProductProfileEntry[];
+}
+
+export interface CommitProductProfilesResult {
+  facility_id: string;
+  transaction_id: string | null;
+  created_count: number;
+  restocked_count: number;
+  items: InventoryItemRecord[];
+  transaction: RecordTransactionResult | null;
 }
 
 export interface RecordTransactionInput {
@@ -267,6 +408,8 @@ export interface RecordTransactionResult {
 }
 
 export function createInventoryService(db: Database.Database) {
+  ensureInventoryProfileColumns(db);
+
   function listItems(
     authContext: AuthenticatedContext,
     options: ListInventoryOptions = {}
@@ -303,9 +446,9 @@ export function createInventoryService(db: Database.Database) {
     if (options.search && options.search.trim().length > 0) {
       const pattern = `%${options.search.trim().toLowerCase()}%`;
       conditions.push(
-        "(LOWER(i.item_name) LIKE ? OR LOWER(COALESCE(i.category, '')) LIKE ? OR LOWER(COALESCE(i.qr_data, '')) LIKE ?)"
+        "(LOWER(i.item_name) LIKE ? OR LOWER(COALESCE(i.category, '')) LIKE ? OR LOWER(COALESCE(i.qr_data, '')) LIKE ? OR LOWER(COALESCE(i.brand, '')) LIKE ? OR LOWER(COALESCE(i.sku_upc, '')) LIKE ? OR LOWER(COALESCE(i.unit_size, '')) LIKE ? OR LOWER(COALESCE(i.tags_json, '')) LIKE ?)"
       );
-      params.push(pattern, pattern, pattern);
+      params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern);
     }
 
     const query = `
@@ -361,6 +504,8 @@ export function createInventoryService(db: Database.Database) {
 
     const id = crypto.randomUUID();
     const initialTxId = input.quantity > 0 ? crypto.randomUUID() : null;
+    const cleanTags = normalizeTags(input.tags);
+    const profileSource = normalizeProfileSource(input.profileSource);
 
     const createTx = db.transaction(() => {
       db.prepare(
@@ -368,8 +513,9 @@ export function createInventoryService(db: Database.Database) {
         INSERT INTO Inventory (
           id, organization_id, location_id, category, item_name,
           quantity, unit, min_threshold, low_stock_limit,
-          updated_by, brought_by, qr_data
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          updated_by, brought_by, qr_data,
+          brand, sku_upc, unit_size, storage_notes, description, tags_json, profile_source
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `
       ).run(
         id,
@@ -383,7 +529,14 @@ export function createInventoryService(db: Database.Database) {
         input.lowStockLimit,
         authContext.userId,
         input.broughtBy || null,
-        input.qrData || null
+        input.qrData || input.skuUpc || null,
+        input.brand || null,
+        input.skuUpc || null,
+        input.unitSize || null,
+        input.storageNotes || null,
+        input.description || null,
+        JSON.stringify(cleanTags),
+        profileSource
       );
 
       if (initialTxId) {
@@ -477,6 +630,20 @@ export function createInventoryService(db: Database.Database) {
       input.brought_by !== undefined ? input.brought_by || null : existing.brought_by;
     const nextQrData =
       input.qr_data !== undefined ? input.qr_data || null : existing.qr_data;
+    const nextBrand = input.brand !== undefined ? input.brand || null : existing.brand;
+    const nextSkuUpc = input.sku_upc !== undefined ? input.sku_upc || null : existing.sku_upc;
+    const nextUnitSize =
+      input.unit_size !== undefined ? input.unit_size || null : existing.unit_size;
+    const nextStorageNotes =
+      input.storage_notes !== undefined ? input.storage_notes || null : existing.storage_notes;
+    const nextDescription =
+      input.description !== undefined ? input.description || null : existing.description;
+    const nextTags =
+      input.tags !== undefined ? normalizeTags(input.tags) : existing.tags;
+    const nextProfileSource =
+      input.profile_source !== undefined
+        ? normalizeProfileSource(input.profile_source)
+        : existing.profile_source;
 
     const updateTx = db.transaction(() => {
       const result = db
@@ -490,6 +657,13 @@ export function createInventoryService(db: Database.Database) {
               low_stock_limit = ?,
               min_threshold = ?,
               qr_data = ?,
+              brand = ?,
+              sku_upc = ?,
+              unit_size = ?,
+              storage_notes = ?,
+              description = ?,
+              tags_json = ?,
+              profile_source = ?,
               updated_by = ?,
               last_updated = CURRENT_TIMESTAMP
           WHERE id = ? AND organization_id = ?
@@ -503,6 +677,13 @@ export function createInventoryService(db: Database.Database) {
           nextThreshold,
           nextThreshold,
           nextQrData,
+          nextBrand,
+          nextSkuUpc,
+          nextUnitSize,
+          nextStorageNotes,
+          nextDescription,
+          JSON.stringify(nextTags),
+          nextProfileSource,
           authContext.userId,
           itemId,
           authContext.organizationId
@@ -820,6 +1001,392 @@ export function createInventoryService(db: Database.Database) {
     return mapped;
   }
 
+  /**
+   * Atomically commits one or more human-reviewed product profiles (DEC-08, DEC-16).
+   * Each entry either creates a new rich product profile (with optional initial stock IN)
+   * or atomically increments stock on a matched existing item (with optional profile metadata enrichment).
+   * Always derives `staff_id`, `updated_by`, and `organization_id` exclusively from `authContext`.
+   */
+  async function commitProductProfiles(
+    authContext: AuthenticatedContext,
+    input: CommitProductProfilesInput,
+    auditService: AuditService,
+    reqAudit: RequestAuditContext
+  ): Promise<CommitProductProfilesResult> {
+    assertFacilityAuthorized(db, authContext, input.facilityId);
+
+    const txId = crypto.randomUUID();
+    const defaultSource: InventoryProfileSource = normalizeProfileSource(input.source ?? "ai_camera");
+    const useCaseLabel =
+      input.useCase?.trim() ||
+      (defaultSource === "manual"
+        ? "Manual Product Profile Intake"
+        : "AI Product Profile Intake");
+
+    const insertItemStmt = db.prepare(
+      `
+      INSERT INTO Inventory (
+        id, organization_id, location_id, category, item_name,
+        quantity, unit, min_threshold, low_stock_limit,
+        updated_by, brought_by, qr_data,
+        brand, sku_upc, unit_size, storage_notes, description, tags_json, profile_source
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `
+    );
+
+    const selectExistingStmt = db.prepare(
+      `
+      SELECT i.*, l.name as location_name
+      FROM Inventory i
+      LEFT JOIN Locations l ON i.location_id = l.id
+      WHERE i.id = ?
+    `
+    );
+
+    const atomicRestockStmt = db.prepare(
+      `
+      UPDATE Inventory
+      SET quantity = quantity + ?,
+          updated_by = ?,
+          last_updated = CURRENT_TIMESTAMP
+      WHERE id = ?
+        AND organization_id = ?
+        AND (quantity + ?) >= 0
+    `
+    );
+
+    const enrichMetadataStmt = db.prepare(
+      `
+      UPDATE Inventory
+      SET item_name = ?,
+          category = ?,
+          unit = ?,
+          low_stock_limit = ?,
+          min_threshold = ?,
+          qr_data = ?,
+          brought_by = ?,
+          brand = ?,
+          sku_upc = ?,
+          unit_size = ?,
+          storage_notes = ?,
+          description = ?,
+          tags_json = ?,
+          profile_source = ?,
+          updated_by = ?,
+          last_updated = CURRENT_TIMESTAMP
+      WHERE id = ? AND organization_id = ?
+    `
+    );
+
+    const insertTxStmt = db.prepare(
+      `
+      INSERT INTO Inventory_Transactions (
+        id, organization_id, location_id, staff_id, client_id, use_case, type, items_json, image_url
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `
+    );
+
+    const transactionLines: InventoryTransactionItemDetail[] = [];
+    const touchedItemIds: string[] = [];
+    const auditEntries: Array<{
+      action: string;
+      resourceId: string;
+      metadata: Record<string, unknown>;
+    }> = [];
+    let createdCount = 0;
+    let restockedCount = 0;
+
+    const executeBatch = db.transaction(() => {
+      for (const entry of input.profiles) {
+        const resolvedAction =
+          entry.action ?? (entry.matched_item_id ? "restock_existing" : "create_new");
+        const entrySource: InventoryProfileSource = normalizeProfileSource(
+          entry.profile_source ?? defaultSource
+        );
+        const cleanTags = normalizeTags(entry.tags);
+
+        if (resolvedAction === "restock_existing") {
+          const targetId = entry.matched_item_id?.trim();
+          if (!targetId) {
+            throw new InventoryServiceError(
+              400,
+              "VALIDATION_ERROR",
+              "matched_item_id is required when restocking an existing inventory item."
+            );
+          }
+
+          const existingRow = selectExistingStmt.get(targetId) as RawInventoryRow | undefined;
+          if (!existingRow) {
+            throw new InventoryServiceError(
+              404,
+              "NOT_FOUND",
+              `Matched inventory item ${targetId} not found.`
+            );
+          }
+          if (existingRow.organization_id !== authContext.organizationId) {
+            throw new InventoryServiceError(
+              403,
+              "FORBIDDEN_TENANT",
+              "Access denied: matched inventory item belongs to a different organization."
+            );
+          }
+          if (existingRow.location_id) {
+            assertFacilityAuthorized(db, authContext, existingRow.location_id);
+          }
+          if (existingRow.location_id !== input.facilityId) {
+            throw new InventoryServiceError(
+              403,
+              "FORBIDDEN_FACILITY",
+              `Matched inventory item "${existingRow.item_name}" does not belong to the selected facility.`
+            );
+          }
+
+          const delta = Math.abs(entry.quantity);
+          if (!Number.isFinite(delta) || delta <= 0) {
+            throw new InventoryServiceError(
+              400,
+              "VALIDATION_ERROR",
+              `Restock quantity for "${existingRow.item_name}" must be positive.`
+            );
+          }
+
+          const previousQuantity = Number(existingRow.quantity ?? 0);
+          const restockRes = atomicRestockStmt.run(
+            delta,
+            authContext.userId,
+            existingRow.id,
+            authContext.organizationId,
+            delta
+          );
+          if (restockRes.changes !== 1) {
+            throw new InventoryServiceError(
+              409,
+              "INVENTORY_CONFLICT",
+              `Failed to atomically restock "${existingRow.item_name}".`
+            );
+          }
+
+          const existingMapped = mapInventoryRow(existingRow);
+          let enriched = false;
+          if (entry.enrich_existing !== false) {
+            const nextThreshold =
+              entry.suggested_min_threshold ??
+              entry.low_stock_limit ??
+              existingMapped.low_stock_limit;
+            const mergedTags =
+              cleanTags.length > 0
+                ? normalizeTags([...existingMapped.tags, ...cleanTags])
+                : existingMapped.tags;
+            const nextName = entry.name?.trim() || existingMapped.item_name;
+            const nextCategory = entry.category?.trim() || existingMapped.category;
+            const nextUnit = entry.unit?.trim() || existingMapped.unit;
+            const nextBrand = entry.brand?.trim() || existingMapped.brand;
+            const nextSkuUpc = entry.sku_upc?.trim() || existingMapped.sku_upc;
+            const nextUnitSize = entry.unit_size?.trim() || existingMapped.unit_size;
+            const nextStorageNotes =
+              entry.storage_notes?.trim() || existingMapped.storage_notes;
+            const nextDescription =
+              entry.description?.trim() || existingMapped.description;
+            const nextQrData =
+              entry.qr_data?.trim() || nextSkuUpc || existingMapped.qr_data;
+            const nextBroughtBy =
+              entry.brought_by?.trim() || input.broughtBy?.trim() || existingMapped.brought_by;
+
+            enrichMetadataStmt.run(
+              nextName,
+              nextCategory,
+              nextUnit,
+              nextThreshold,
+              nextThreshold,
+              nextQrData,
+              nextBroughtBy,
+              nextBrand,
+              nextSkuUpc,
+              nextUnitSize,
+              nextStorageNotes,
+              nextDescription,
+              JSON.stringify(mergedTags),
+              entrySource === "manual" ? existingMapped.profile_source : "ai_enriched",
+              authContext.userId,
+              existingRow.id,
+              authContext.organizationId
+            );
+            enriched = true;
+          }
+
+          const updatedRow = selectExistingStmt.get(existingRow.id) as RawInventoryRow;
+          const newQuantity = Number(updatedRow.quantity ?? previousQuantity + delta);
+
+          transactionLines.push({
+            id: existingRow.id,
+            item_name: updatedRow.item_name,
+            quantity_change: delta,
+            delta,
+            previous_quantity: previousQuantity,
+            new_quantity: newQuantity,
+            unit: updatedRow.unit ?? existingMapped.unit,
+            location_id: input.facilityId,
+          });
+          touchedItemIds.push(existingRow.id);
+          restockedCount += 1;
+          auditEntries.push({
+            action: "INVENTORY_PROFILE_RESTOCKED",
+            resourceId: existingRow.id,
+            metadata: {
+              item_name: updatedRow.item_name,
+              previous_quantity: previousQuantity,
+              new_quantity: newQuantity,
+              delta,
+              enriched,
+              profile_source: entrySource,
+              agent_reasoning: entry.agent_reasoning ?? null,
+              transaction_id: txId,
+            },
+          });
+        } else {
+          const id = crypto.randomUUID();
+          const threshold =
+            entry.suggested_min_threshold ?? entry.low_stock_limit ?? 10;
+          const itemCategory = entry.category?.trim() || "Facility";
+          const itemUnit = entry.unit?.trim() || "pcs";
+          const itemQuantity = Number(entry.quantity ?? 0);
+          const itemBroughtBy =
+            entry.brought_by?.trim() || input.broughtBy?.trim() || null;
+          const itemSkuUpc = entry.sku_upc?.trim() || null;
+          const itemQrData = entry.qr_data?.trim() || itemSkuUpc || null;
+
+          insertItemStmt.run(
+            id,
+            authContext.organizationId,
+            input.facilityId,
+            itemCategory,
+            entry.name.trim(),
+            itemQuantity,
+            itemUnit,
+            threshold,
+            threshold,
+            authContext.userId,
+            itemBroughtBy,
+            itemQrData,
+            entry.brand?.trim() || null,
+            itemSkuUpc,
+            entry.unit_size?.trim() || null,
+            entry.storage_notes?.trim() || null,
+            entry.description?.trim() || null,
+            JSON.stringify(cleanTags),
+            entrySource
+          );
+
+          if (itemQuantity > 0) {
+            transactionLines.push({
+              id,
+              item_name: entry.name.trim(),
+              quantity_change: itemQuantity,
+              delta: itemQuantity,
+              previous_quantity: 0,
+              new_quantity: itemQuantity,
+              unit: itemUnit,
+              location_id: input.facilityId,
+            });
+          }
+
+          touchedItemIds.push(id);
+          createdCount += 1;
+          auditEntries.push({
+            action: "INVENTORY_PROFILE_CREATED",
+            resourceId: id,
+            metadata: {
+              item_name: entry.name.trim(),
+              brand: entry.brand?.trim() || null,
+              category: itemCategory,
+              sku_upc: itemSkuUpc,
+              unit: itemUnit,
+              unit_size: entry.unit_size?.trim() || null,
+              low_stock_limit: threshold,
+              quantity: itemQuantity,
+              tags: cleanTags,
+              profile_source: entrySource,
+              agent_reasoning: entry.agent_reasoning ?? null,
+              transaction_id: itemQuantity > 0 ? txId : null,
+            },
+          });
+        }
+      }
+
+      if (transactionLines.length > 0) {
+        insertTxStmt.run(
+          txId,
+          authContext.organizationId,
+          input.facilityId,
+          authContext.userId,
+          null,
+          useCaseLabel,
+          "IN",
+          JSON.stringify(transactionLines),
+          null
+        );
+      }
+    });
+
+    executeBatch.immediate();
+
+    const committedItems = touchedItemIds.map((id) => getItemById(authContext, id));
+    const committedTxId = transactionLines.length > 0 ? txId : null;
+
+    for (const entry of auditEntries) {
+      await auditService.record({
+        actorId: authContext.userId,
+        organizationId: authContext.organizationId,
+        facilityId: input.facilityId,
+        resourceType: "inventory_item",
+        resourceId: entry.resourceId,
+        action: entry.action,
+        ipAddress: reqAudit.ipAddress,
+        userAgent: reqAudit.userAgent,
+        metadata: entry.metadata,
+      });
+    }
+
+    if (committedTxId) {
+      await auditService.record({
+        actorId: authContext.userId,
+        organizationId: authContext.organizationId,
+        facilityId: input.facilityId,
+        resourceType: "inventory_transaction",
+        resourceId: committedTxId,
+        action: "INVENTORY_IN",
+        ipAddress: reqAudit.ipAddress,
+        userAgent: reqAudit.userAgent,
+        metadata: {
+          transaction_id: committedTxId,
+          type: "IN",
+          use_case: useCaseLabel,
+          source: defaultSource,
+          items: transactionLines,
+        },
+      });
+    }
+
+    return {
+      facility_id: input.facilityId,
+      transaction_id: committedTxId,
+      created_count: createdCount,
+      restocked_count: restockedCount,
+      items: committedItems,
+      transaction: committedTxId
+        ? {
+            id: committedTxId,
+            type: "IN",
+            location_id: input.facilityId,
+            facility_id: input.facilityId,
+            staff_id: authContext.userId,
+            organization_id: authContext.organizationId,
+            items: transactionLines,
+          }
+        : null,
+    };
+  }
+
   return {
     listItems,
     getItemById,
@@ -827,5 +1394,6 @@ export function createInventoryService(db: Database.Database) {
     updateItemMetadata,
     recordTransaction,
     listTransactions,
+    commitProductProfiles,
   };
 }

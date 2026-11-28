@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Barcode,
   Camera,
   CheckCircle2,
   Edit3,
@@ -15,12 +16,18 @@ import {
   Search,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { useAuthSafe } from '../contexts/AuthContext';
 import { apiFetch } from '../lib/api';
+import ProductProfileReview, {
+  type ProfileCommitPayload,
+  type ProfilePipelineSummary,
+  type ProposedProfileDraft,
+} from './ProductProfileReview';
 
 export interface InventoryItem {
   id: string;
@@ -37,6 +44,13 @@ export interface InventoryItem {
   is_low_stock?: boolean;
   qr_data?: string | null;
   brought_by?: string | null;
+  brand?: string | null;
+  sku_upc?: string | null;
+  unit_size?: string | null;
+  storage_notes?: string | null;
+  description?: string | null;
+  tags?: string[];
+  profile_source?: string | null;
   last_updated?: string | null;
 }
 
@@ -101,6 +115,14 @@ interface BatchReviewState {
   rows: ProposalRow[];
   unknown: Array<{ description: string }>;
   movementType: 'OUT' | 'IN' | 'USE';
+}
+
+interface ProfileReviewState {
+  mode: 'ai_proposal' | 'manual_fallback';
+  source: 'ai_camera' | 'ai_upload' | 'manual';
+  notice: string | null;
+  pipelineSummary: ProfilePipelineSummary | null;
+  profiles: ProposedProfileDraft[];
 }
 
 interface ParsedApiError {
@@ -201,6 +223,19 @@ export default function InventorySystem() {
   const [isProcessingVision, setIsProcessingVision] = useState(false);
   const [batchReview, setBatchReview] = useState<BatchReviewState | null>(null);
 
+  // AI Agentic Product Profile Maker states (DEC-16)
+  const [isProfileMakerOpen, setIsProfileMakerOpen] = useState(false);
+  const [profileCaptureMode, setProfileCaptureMode] = useState<'camera' | 'upload'>('camera');
+  const [profileBarcode, setProfileBarcode] = useState('');
+  const [profileStaffNotes, setProfileStaffNotes] = useState('');
+  const [profileStage, setProfileStage] = useState<
+    'idle' | 'analyzing_photo' | 'building_profile'
+  >('idle');
+  const [profileCameraWarning, setProfileCameraWarning] = useState<string | null>(null);
+  const [profileReview, setProfileReview] = useState<ProfileReviewState | null>(null);
+  const profileVideoRef = useRef<HTMLVideoElement | null>(null);
+  const profileStageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Camera & QR resource refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -237,6 +272,12 @@ export default function InventorySystem() {
     low_stock_limit: 10,
     qr_data: '',
     brought_by: '',
+    brand: '',
+    sku_upc: '',
+    unit_size: '',
+    storage_notes: '',
+    description: '',
+    tagsInput: '',
   });
 
   const activeWriteFacilityId = useMemo(() => {
@@ -250,6 +291,10 @@ export default function InventorySystem() {
 
   const stopCamera = useCallback(() => {
     cameraSessionIdRef.current += 1;
+    if (profileStageTimerRef.current !== null) {
+      clearTimeout(profileStageTimerRef.current);
+      profileStageTimerRef.current = null;
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => {
         try {
@@ -262,6 +307,9 @@ export default function InventorySystem() {
     }
     if (videoRef.current) {
       videoRef.current.srcObject = null;
+    }
+    if (profileVideoRef.current) {
+      profileVideoRef.current.srcObject = null;
     }
   }, []);
 
@@ -534,6 +582,339 @@ export default function InventorySystem() {
   const closePileScan = () => {
     stopCamera();
     setIsPileScanning(false);
+  };
+
+  // ---------------------------------------------------------------------------
+  // AI Agentic Camera Product Profile Maker handlers (DEC-16, DEC-08)
+  // ---------------------------------------------------------------------------
+  const buildLocalManualDraft = useCallback(
+    (barcodeValue: string, notesValue: string, reason: string): ProposedProfileDraft[] => [
+      {
+        temp_id: makeRowKey(),
+        action: 'create_new',
+        match_status: 'new_product',
+        matched_item_id: null,
+        matched_item_name: null,
+        matched_current_quantity: null,
+        match_reason: null,
+        name: '',
+        brand: '',
+        category: 'Facility',
+        sku_upc: barcodeValue.trim(),
+        unit: 'pcs',
+        unit_size: '',
+        suggested_min_threshold: 10,
+        storage_notes: '',
+        description: notesValue.trim(),
+        tags: [],
+        estimated_quantity: 1,
+        confidence: 'low',
+        agent_reasoning: reason,
+        condition_notes: null,
+      },
+    ],
+    []
+  );
+
+  const openManualProfileReview = useCallback(
+    (notice: string, drafts?: ProposedProfileDraft[]) => {
+      stopCamera();
+      void stopQrScanner();
+      setIsProfileMakerOpen(false);
+      setIsPileScanning(false);
+      setIsScanningQR(false);
+      setProfileStage('idle');
+      setModalError(null);
+
+      setProfileReview({
+        mode: 'manual_fallback',
+        source: 'manual',
+        notice,
+        pipelineSummary: null,
+        profiles:
+          drafts && drafts.length > 0
+            ? drafts
+            : buildLocalManualDraft(
+                profileBarcode,
+                profileStaffNotes,
+                'Manual product profile entry selected.'
+              ),
+      });
+    },
+    [buildLocalManualDraft, profileBarcode, profileStaffNotes, stopCamera, stopQrScanner]
+  );
+
+  const startProfileCamera = useCallback(async () => {
+    await stopQrScanner();
+    setIsScanningQR(false);
+    setIsPileScanning(false);
+    stopCamera();
+    setProfileCameraWarning(null);
+
+    const sessionId = cameraSessionIdRef.current;
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      setProfileCaptureMode('upload');
+      setProfileCameraWarning(
+        'Live camera is not available in this browser. Upload a product photo or switch to manual entry.'
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+      });
+
+      if (!isMountedRef.current || cameraSessionIdRef.current !== sessionId) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      streamRef.current = stream;
+      if (profileVideoRef.current) {
+        profileVideoRef.current.srcObject = stream;
+      }
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const reason = err instanceof Error ? err.message : 'Camera permission denied';
+      setProfileCaptureMode('upload');
+      setProfileCameraWarning(
+        `Could not access camera (${reason}). Upload a photo instead or create a manual profile.`
+      );
+    }
+  }, [stopCamera, stopQrScanner]);
+
+  const openProfileMaker = () => {
+    setBannerError(null);
+    setBannerSuccess(null);
+    setModalError(null);
+    setProfileBarcode('');
+    setProfileStaffNotes('');
+    setProfileCameraWarning(null);
+    setProfileStage('idle');
+    setProfileCaptureMode('camera');
+    setIsProfileMakerOpen(true);
+    void startProfileCamera();
+  };
+
+  const closeProfileMaker = useCallback(() => {
+    stopCamera();
+    setIsProfileMakerOpen(false);
+    setProfileStage('idle');
+  }, [stopCamera]);
+
+  const switchProfileCaptureMode = (nextMode: 'camera' | 'upload') => {
+    if (nextMode === profileCaptureMode) return;
+    if (nextMode === 'upload') {
+      stopCamera();
+      setProfileCaptureMode('upload');
+      return;
+    }
+    setProfileCaptureMode('camera');
+    void startProfileCamera();
+  };
+
+  const submitImageForProfileProposal = async (
+    imageBase64: string,
+    mimeType: string,
+    source: 'ai_camera' | 'ai_upload'
+  ) => {
+    stopCamera();
+    setModalError(null);
+    setProfileStage('analyzing_photo');
+
+    profileStageTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) {
+        setProfileStage('building_profile');
+      }
+    }, 350);
+
+    try {
+      const res = await apiFetch('/api/inventory/profile/propose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64,
+          mimeType,
+          facilityId: activeWriteFacilityId || undefined,
+          barcode: profileBarcode.trim() || null,
+          staffNotes: profileStaffNotes.trim() || null,
+          source,
+        }),
+      });
+
+      if (profileStageTimerRef.current !== null) {
+        clearTimeout(profileStageTimerRef.current);
+        profileStageTimerRef.current = null;
+      }
+
+      if (!isMountedRef.current) return;
+
+      if (!res.ok) {
+        let errorMessage = 'AI Product Profile Maker is currently unavailable.';
+        let draftProfiles: ProposedProfileDraft[] | undefined;
+        try {
+          const errBody = (await res.json()) as {
+            error?: string;
+            draft_profiles?: ProposedProfileDraft[];
+          };
+          if (errBody.error) errorMessage = errBody.error;
+          if (Array.isArray(errBody.draft_profiles) && errBody.draft_profiles.length > 0) {
+            draftProfiles = errBody.draft_profiles;
+          }
+        } catch {
+          // Keep default fallback message
+        }
+
+        openManualProfileReview(
+          `AI unavailable: ${errorMessage}`,
+          draftProfiles
+        );
+        return;
+      }
+
+      const data = (await res.json()) as {
+        pipeline?: ProfilePipelineSummary;
+        profiles?: ProposedProfileDraft[];
+      };
+
+      const proposed = Array.isArray(data.profiles) ? data.profiles : [];
+      setIsProfileMakerOpen(false);
+      setProfileStage('idle');
+
+      if (proposed.length === 0) {
+        openManualProfileReview(
+          'AI did not detect any distinct products in that photo. Complete a manual product profile below.'
+        );
+        return;
+      }
+
+      setProfileReview({
+        mode: 'ai_proposal',
+        source,
+        notice:
+          'AI synthesized the product profile(s) below and checked your existing catalog for duplicates. Review or edit any field before saving.',
+        pipelineSummary: data.pipeline ?? null,
+        profiles: proposed,
+      });
+    } catch (err) {
+      if (profileStageTimerRef.current !== null) {
+        clearTimeout(profileStageTimerRef.current);
+        profileStageTimerRef.current = null;
+      }
+      if (!isMountedRef.current) return;
+      const msg = err instanceof Error ? err.message : 'Network error';
+      openManualProfileReview(
+        `AI Product Profile Maker request failed (${msg}). Complete the product profile manually below.`
+      );
+    } finally {
+      if (isMountedRef.current) {
+        setProfileStage('idle');
+      }
+    }
+  };
+
+  const captureProfilePhoto = async () => {
+    if (!profileVideoRef.current) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = profileVideoRef.current.videoWidth || 640;
+    canvas.height = profileVideoRef.current.videoHeight || 480;
+    const ctx = canvas.getContext('2d');
+
+    if (!ctx) {
+      openManualProfileReview(
+        'Unable to capture video frame. Complete the product profile manually below.'
+      );
+      return;
+    }
+
+    try {
+      ctx.drawImage(profileVideoRef.current, 0, 0, canvas.width, canvas.height);
+    } catch {
+      // jsdom or unready video element fallback still produces valid data URL
+    }
+
+    const base64Image = canvas.toDataURL('image/jpeg', 0.82);
+    await submitImageForProfileProposal(base64Image, 'image/jpeg', 'ai_camera');
+  };
+
+  const handleProfileFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const mimeType = file.type && file.type.startsWith('image/') ? file.type : 'image/jpeg';
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (!result) {
+        openManualProfileReview('Could not read uploaded image. Complete the profile manually below.');
+        return;
+      }
+      void submitImageForProfileProposal(result, mimeType, 'ai_upload');
+    };
+    reader.onerror = () => {
+      openManualProfileReview('Could not read uploaded image. Complete the profile manually below.');
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const commitReviewedProfiles = async (payload: ProfileCommitPayload) => {
+    setModalError(null);
+    setBannerError(null);
+    setIsSubmitting(true);
+
+    try {
+      const res = await apiFetch('/api/inventory/profile/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        const err = await parseApiError(res, 'Failed to save product profiles.');
+        setModalError(err.message);
+        return;
+      }
+
+      const data = (await res.json()) as {
+        created_count?: number;
+        restocked_count?: number;
+      };
+      const createdCount = data.created_count ?? 0;
+      const restockedCount = data.restocked_count ?? 0;
+
+      const summaryParts: string[] = [];
+      if (createdCount > 0) {
+        summaryParts.push(
+          `created ${createdCount} new product ${createdCount === 1 ? 'profile' : 'profiles'}`
+        );
+      }
+      if (restockedCount > 0) {
+        summaryParts.push(
+          `restocked ${restockedCount} existing ${restockedCount === 1 ? 'item' : 'items'}`
+        );
+      }
+
+      setProfileReview(null);
+      setModalError(null);
+      setBannerSuccess(
+        summaryParts.length > 0
+          ? `Successfully ${summaryParts.join(' and ')} (stock & audit trail updated).`
+          : 'Product profiles saved and audited.'
+      );
+      await fetchData();
+    } catch (err) {
+      setModalError(
+        err instanceof Error ? err.message : 'Network error saving product profiles.'
+      );
+    } finally {
+      if (isMountedRef.current) {
+        setIsSubmitting(false);
+      }
+    }
   };
 
   const capturePileScan = async () => {
@@ -927,6 +1308,12 @@ export default function InventorySystem() {
       low_stock_limit: item.low_stock_limit ?? item.min_threshold ?? 10,
       qr_data: item.qr_data ?? '',
       brought_by: item.brought_by ?? '',
+      brand: item.brand ?? '',
+      sku_upc: item.sku_upc ?? '',
+      unit_size: item.unit_size ?? '',
+      storage_notes: item.storage_notes ?? '',
+      description: item.description ?? '',
+      tagsInput: Array.isArray(item.tags) ? item.tags.join(', ') : '',
     });
   };
 
@@ -937,10 +1324,27 @@ export default function InventorySystem() {
     setModalError(null);
     setIsSubmitting(true);
     try {
+      const parsedTags = editForm.tagsInput
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
       const res = await apiFetch(`/api/inventory/${editingItem.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editForm),
+        body: JSON.stringify({
+          item_name: editForm.item_name,
+          category: editForm.category,
+          unit: editForm.unit,
+          low_stock_limit: editForm.low_stock_limit,
+          qr_data: editForm.qr_data,
+          brought_by: editForm.brought_by,
+          brand: editForm.brand || null,
+          sku_upc: editForm.sku_upc || null,
+          unit_size: editForm.unit_size || null,
+          storage_notes: editForm.storage_notes || null,
+          description: editForm.description || null,
+          tags: parsedTags,
+        }),
       });
 
       if (!res.ok) {
@@ -967,6 +1371,7 @@ export default function InventorySystem() {
     stopCamera();
     void stopQrScanner();
     setIsPileScanning(false);
+    setIsProfileMakerOpen(false);
     setIsScanningQR(false);
     setActiveTab(tab);
   };
@@ -994,8 +1399,10 @@ export default function InventorySystem() {
       if (lowStockOnly && !isLow) return false;
       if (categoryFilter !== 'ALL' && item.category !== categoryFilter) return false;
       if (query) {
-        const haystack = `${item.item_name} ${item.category} ${item.qr_data ?? ''} ${
-          item.location_name ?? ''
+        const haystack = `${item.item_name} ${item.brand ?? ''} ${item.category} ${
+          item.sku_upc ?? ''
+        } ${item.unit_size ?? ''} ${item.qr_data ?? ''} ${item.location_name ?? ''} ${
+          Array.isArray(item.tags) ? item.tags.join(' ') : ''
         }`.toLowerCase();
         if (!haystack.includes(query)) return false;
       }
@@ -1098,6 +1505,13 @@ export default function InventorySystem() {
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
+                onClick={openProfileMaker}
+                className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2 hover:bg-indigo-700 transition-colors shadow-sm"
+              >
+                <Sparkles size={18} /> AI Profile Maker
+              </button>
+              <button
+                type="button"
                 onClick={() => openAddInventoryModal()}
                 className="bg-blue-600 text-white px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2 hover:bg-blue-700 transition-colors shadow-sm"
               >
@@ -1194,7 +1608,7 @@ export default function InventorySystem() {
                 <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="search"
-                  placeholder="Search items or QR..."
+                  placeholder="Search items, brand, SKU..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="bg-white border border-zinc-200 rounded-lg pl-9 pr-3 py-1.5 text-sm text-zinc-700 w-48"
@@ -1287,13 +1701,37 @@ export default function InventorySystem() {
                               </div>
                             </div>
                             <p className="text-xs text-zinc-500 uppercase tracking-wider font-semibold">
+                              {item.brand ? `${item.brand} • ` : ''}
                               {item.category}
                               {item.location_name ? ` • ${item.location_name}` : ''}
                             </p>
+                            {item.unit_size && (
+                              <p className="text-xs text-zinc-600 font-medium mt-1">
+                                {item.unit_size}
+                              </p>
+                            )}
                             <p className="text-xs text-zinc-400 mt-1">
                               Alert threshold: {threshold} {item.unit}
-                              {item.qr_data ? ` • QR: ${item.qr_data}` : ''}
+                              {item.sku_upc ? ` • SKU: ${item.sku_upc}` : ''}
+                              {!item.sku_upc && item.qr_data ? ` • QR: ${item.qr_data}` : ''}
                             </p>
+                            {item.storage_notes && (
+                              <p className="text-[11px] text-zinc-500 mt-1.5 line-clamp-2">
+                                Storage: {item.storage_notes}
+                              </p>
+                            )}
+                            {Array.isArray(item.tags) && item.tags.length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-2">
+                                {item.tags.slice(0, 4).map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-zinc-100 text-zinc-600"
+                                  >
+                                    #{tag}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           </div>
 
                           <div className="mt-4 flex items-end justify-between">
@@ -1540,6 +1978,243 @@ export default function InventorySystem() {
           </>
         )}
       </div>
+
+      {/* AI Agentic Product Profile Maker Capture Modal (DEC-16) */}
+      {isProfileMakerOpen && (
+        <div
+          className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="ai-profile-maker-modal-title"
+        >
+          <div className="bg-zinc-950 text-white rounded-3xl shadow-2xl max-w-2xl w-full overflow-hidden border border-zinc-800 flex flex-col max-h-[92vh]">
+            {/* Modal Header */}
+            <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between gap-3">
+              <div>
+                <h3
+                  id="ai-profile-maker-modal-title"
+                  className="font-bold text-base flex items-center gap-2"
+                >
+                  <Sparkles className="w-5 h-5 text-indigo-400" />
+                  AI Product Profile Maker
+                </h3>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Photograph or upload items to synthesize complete product profiles and detect
+                  existing catalog matches.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    openManualProfileReview(
+                      'Manual product profile entry selected. Fill out the fields below and save.'
+                    )
+                  }
+                  className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 rounded-lg text-xs font-bold transition-colors"
+                >
+                  Manual Profile
+                </button>
+                <button
+                  type="button"
+                  aria-label="Close AI profile maker"
+                  onClick={closeProfileMaker}
+                  className="w-9 h-9 bg-zinc-800 hover:bg-zinc-700 rounded-full flex items-center justify-center text-white transition-colors"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            {/* Mode Switcher */}
+            <div className="px-5 pt-4 flex items-center gap-2">
+              <div className="inline-flex p-1 bg-zinc-900 rounded-xl border border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => switchProfileCaptureMode('camera')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                    profileCaptureMode === 'camera'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <Camera size={14} /> Live Camera
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchProfileCaptureMode('upload')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                    profileCaptureMode === 'upload'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <Upload size={14} /> Upload Photo
+                </button>
+              </div>
+            </div>
+
+            {/* Optional Context Inputs */}
+            <div className="px-5 pt-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label
+                  htmlFor="profile-maker-barcode"
+                  className="block text-[11px] font-bold text-zinc-400 uppercase mb-1 flex items-center gap-1"
+                >
+                  <Barcode className="w-3 h-3" /> Barcode / UPC (Optional)
+                </label>
+                <input
+                  id="profile-maker-barcode"
+                  type="text"
+                  placeholder="Scan or type UPC digits..."
+                  value={profileBarcode}
+                  onChange={(e) => setProfileBarcode(e.target.value)}
+                  className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white placeholder:text-zinc-500 font-mono"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="profile-maker-notes"
+                  className="block text-[11px] font-bold text-zinc-400 uppercase mb-1"
+                >
+                  Staff Context Notes (Optional)
+                </label>
+                <input
+                  id="profile-maker-notes"
+                  type="text"
+                  placeholder="e.g. Unopened pallet from food bank"
+                  value={profileStaffNotes}
+                  onChange={(e) => setProfileStaffNotes(e.target.value)}
+                  className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white placeholder:text-zinc-500"
+                />
+              </div>
+            </div>
+
+            {profileCameraWarning && (
+              <div
+                role="status"
+                className="mx-5 mt-3 p-2.5 rounded-xl bg-amber-950/60 border border-amber-700/60 text-amber-200 text-xs"
+              >
+                {profileCameraWarning}
+              </div>
+            )}
+
+            {/* Camera / Upload Viewport */}
+            <div className="relative m-5 rounded-2xl overflow-hidden bg-zinc-900 border border-zinc-800 min-h-[280px] flex flex-col items-center justify-center">
+              {profileCaptureMode === 'camera' ? (
+                <>
+                  <video
+                    ref={profileVideoRef}
+                    autoPlay
+                    playsInline
+                    className="w-full h-[320px] object-cover"
+                  />
+                  <div className="absolute bottom-4 left-0 right-0 flex justify-center">
+                    <button
+                      type="button"
+                      aria-label="Capture product photo"
+                      onClick={() => void captureProfilePhoto()}
+                      disabled={profileStage !== 'idle'}
+                      className="w-16 h-16 rounded-full border-4 border-white flex items-center justify-center p-1 bg-black/30 hover:bg-black/50 disabled:opacity-50 transition-colors"
+                    >
+                      <div
+                        className={`w-full h-full bg-white rounded-full ${
+                          profileStage !== 'idle' ? 'animate-pulse' : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="p-8 text-center flex flex-col items-center">
+                  <div className="w-14 h-14 rounded-2xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center mb-3">
+                    <Upload className="w-7 h-7 text-indigo-300" />
+                  </div>
+                  <p className="text-sm font-bold text-white">
+                    Upload a product photo for AI profile synthesis
+                  </p>
+                  <p className="text-xs text-zinc-400 mt-1 mb-4 max-w-sm">
+                    Supports JPEG, PNG, WebP, or HEIC photos of individual items, labels, or
+                    donation pallets.
+                  </p>
+                  <label className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer transition-colors">
+                    Choose Image File
+                    <input
+                      type="file"
+                      accept="image/*"
+                      aria-label="Upload product photo"
+                      onChange={handleProfileFileUpload}
+                      disabled={profileStage !== 'idle'}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {/* Agentic Multi-Stage Progress Overlay */}
+              {profileStage !== 'idle' && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="absolute inset-0 bg-zinc-950/85 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center"
+                >
+                  <Loader2 className="w-11 h-11 animate-spin text-indigo-400 mb-3" />
+                  <p className="font-bold text-base text-white">
+                    {profileStage === 'analyzing_photo'
+                      ? 'Analyzing photo...'
+                      : 'Building product profile & checking catalog...'}
+                  </p>
+                  <div className="mt-3 space-y-1.5 text-xs text-zinc-300">
+                    <p
+                      className={
+                        profileStage === 'analyzing_photo'
+                          ? 'text-indigo-300 font-semibold'
+                          : 'text-emerald-400'
+                      }
+                    >
+                      1. Vision Extraction: Reading labels, brands, pack sizes &amp; barcodes
+                    </p>
+                    <p
+                      className={
+                        profileStage === 'building_profile'
+                          ? 'text-indigo-300 font-semibold'
+                          : 'text-zinc-500'
+                      }
+                    >
+                      2. Profile Enrichment &amp; Deduplication: Matching catalog &amp; building
+                      structured profile
+                    </p>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Editable AI / Manual Product Profile Review Modal (DEC-08, DEC-16) */}
+      {profileReview && (
+        <ProductProfileReview
+          mode={profileReview.mode}
+          source={profileReview.source}
+          facilityId={activeWriteFacilityId}
+          facilityName={
+            facilities.find((f) => f.id === activeWriteFacilityId)?.name ??
+            activeWriteFacilityId
+          }
+          notice={profileReview.notice}
+          pipelineSummary={profileReview.pipelineSummary}
+          initialProfiles={profileReview.profiles}
+          existingItems={items}
+          isSubmitting={isSubmitting}
+          error={modalError}
+          onClose={() => {
+            setProfileReview(null);
+            setModalError(null);
+          }}
+          onConfirmCommit={commitReviewedProfiles}
+        />
+      )}
 
       {/* Pile Scan Camera Modal */}
       {isPileScanning && (
@@ -2297,6 +2972,66 @@ export default function InventorySystem() {
                   className="w-full bg-zinc-100 border-none rounded-xl px-4 py-3"
                   value={editForm.qr_data}
                   onChange={(e) => setEditForm({ ...editForm, qr_data: e.target.value })}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-zinc-500 uppercase mb-1">
+                    Brand (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    className="w-full bg-zinc-100 border-none rounded-xl px-4 py-3"
+                    value={editForm.brand}
+                    onChange={(e) => setEditForm({ ...editForm, brand: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-zinc-500 uppercase mb-1">
+                    SKU / UPC (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    className="w-full bg-zinc-100 border-none rounded-xl px-4 py-3 font-mono text-sm"
+                    value={editForm.sku_upc}
+                    onChange={(e) => setEditForm({ ...editForm, sku_upc: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-zinc-500 uppercase mb-1">
+                  Unit / Pack Size (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. 24-pack / 16.9 oz bottles"
+                  className="w-full bg-zinc-100 border-none rounded-xl px-4 py-3"
+                  value={editForm.unit_size}
+                  onChange={(e) => setEditForm({ ...editForm, unit_size: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-zinc-500 uppercase mb-1">
+                  Storage &amp; Handling Notes (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Keep dry, ambient temp"
+                  className="w-full bg-zinc-100 border-none rounded-xl px-4 py-3"
+                  value={editForm.storage_notes}
+                  onChange={(e) => setEditForm({ ...editForm, storage_notes: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-zinc-500 uppercase mb-1">
+                  Tags (comma-separated)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. beverage, shelf-stable"
+                  className="w-full bg-zinc-100 border-none rounded-xl px-4 py-3"
+                  value={editForm.tagsInput}
+                  onChange={(e) => setEditForm({ ...editForm, tagsInput: e.target.value })}
                 />
               </div>
               <div className="flex gap-3 pt-4">
