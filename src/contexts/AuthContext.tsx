@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useState, ReactNode } from "react";
 import { useUser } from "@clerk/clerk-react";
 
 interface AuthContextType {
@@ -19,10 +19,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchUserData = async () => {
+  const fetchUserData = useCallback(async () => {
     if (!user) {
       setSiteId(null);
       setRole(null);
+      setError(null);
       setIsLoading(false);
       return;
     }
@@ -56,13 +57,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [user]);
 
   useEffect(() => {
     if (isClerkLoaded) {
-      fetchUserData();
+      void fetchUserData();
     }
-  }, [isClerkLoaded, user?.id]);
+  }, [isClerkLoaded, fetchUserData]);
 
   const value: AuthContextType = {
     userId: user?.id || "system",

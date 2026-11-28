@@ -2,6 +2,9 @@ import express from "express";
 import Database from "better-sqlite3";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
+import fs from "fs";
+import type { IncomingMessage, ServerResponse } from "http";
+import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 
@@ -13,6 +16,81 @@ const projectRoot =
   path.basename(__dirname) === "dist-server"
     ? path.resolve(__dirname, "..")
     : __dirname;
+
+const BOOTSTRAP_ADMIN_EMAILS = ["ryan.fortin@mwvcaa.org", "rykwonfeezy@gmail.com"];
+
+export function isServerlessEnvironment(): boolean {
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME
+  );
+}
+
+export function resolveDatabasePath(explicitPath?: string): string {
+  if (explicitPath && explicitPath.trim().length > 0) {
+    return explicitPath.trim();
+  }
+  const envPath = process.env.ACTIONOS_DB_PATH?.trim();
+  if (envPath) {
+    return envPath;
+  }
+  if (isServerlessEnvironment()) {
+    return path.join(os.tmpdir(), "actionos.db");
+  }
+  try {
+    fs.accessSync(process.cwd(), fs.constants.W_OK);
+    return "actionos.db";
+  } catch {
+    console.warn("[DB] Working directory is not writable; using temporary directory for SQLite.");
+    return path.join(os.tmpdir(), "actionos.db");
+  }
+}
+
+function openDatabaseWithFallback(explicitPath?: string): Database.Database {
+  const resolvedPath = resolveDatabasePath(explicitPath);
+
+  const openPath = (targetPath: string): Database.Database => {
+    if (targetPath !== ":memory:") {
+      const parentDir = path.dirname(targetPath);
+      if (parentDir && parentDir !== ".") {
+        fs.mkdirSync(parentDir, { recursive: true });
+      }
+    }
+    return new Database(targetPath);
+  };
+
+  try {
+    return openPath(resolvedPath);
+  } catch (primaryError) {
+    if (explicitPath && explicitPath.trim().length > 0) {
+      throw primaryError;
+    }
+
+    const tmpDbPath = path.join(os.tmpdir(), "actionos.db");
+    if (resolvedPath !== tmpDbPath && resolvedPath !== ":memory:") {
+      try {
+        console.warn(
+          `[DB] Failed to open SQLite at "${resolvedPath}"; retrying at "${tmpDbPath}".`,
+          primaryError
+        );
+        return openPath(tmpDbPath);
+      } catch (tmpError) {
+        console.warn(
+          `[DB] Failed to open SQLite at "${tmpDbPath}"; falling back to in-memory database.`,
+          tmpError
+        );
+        return new Database(":memory:");
+      }
+    }
+
+    console.warn(
+      `[DB] Failed to open SQLite at "${resolvedPath}"; falling back to in-memory database.`,
+      primaryError
+    );
+    return new Database(":memory:");
+  }
+}
 
 interface UserAccessSummaryRow {
   user_id: string;
@@ -50,8 +128,8 @@ export function getAiClient(): GoogleGenAI | null {
   return cachedAiClient;
 }
 
-export function initDatabase(dbPath = process.env.ACTIONOS_DB_PATH || "actionos.db"): Database.Database {
-  const db = new Database(dbPath);
+export function initDatabase(dbPath?: string): Database.Database {
+  const db = openDatabaseWithFallback(dbPath);
 
   // Initialize DB schema
   db.exec(`
@@ -349,59 +427,96 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   // Sync user from Clerk to local DB
   app.post("/api/auth/sync", (req, res) => {
     try {
-      const { id, email } = req.body;
-      const firstName = req.body.firstName || null;
-      const lastName = req.body.lastName || null;
-      console.log(`[Sync] Attempting sync for ${email} (${id})`);
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      const rawEmail = typeof body.email === "string" ? body.email.trim() : "";
+      const normalizedEmail = rawEmail.toLowerCase();
+      const firstName = typeof body.firstName === "string" && body.firstName.trim() ? body.firstName.trim() : null;
+      const lastName = typeof body.lastName === "string" && body.lastName.trim() ? body.lastName.trim() : null;
+      console.log(`[Sync] Attempting sync for ${normalizedEmail || "(missing email)"} (${id || "missing id"})`);
       
-      if (!id || !email) {
+      if (!id || !normalizedEmail) {
         console.error("[Sync] Missing user data");
-        return res.status(400).json({ error: "Missing user data" });
+        return res.status(400).json({ error: "Missing user data", code: "MISSING_USER_DATA" });
       }
 
-      let user = db.prepare("SELECT * FROM Users WHERE email = ?").get(email) as any;
+      const isBootstrapAdmin = BOOTSTRAP_ADMIN_EMAILS.includes(normalizedEmail);
+      let user = db.prepare("SELECT * FROM Users WHERE LOWER(email) = ?").get(normalizedEmail) as any;
+      if (!user) {
+        user = db.prepare("SELECT * FROM Users WHERE id = ?").get(id) as any;
+      }
       
       if (!user) {
-        console.log(`[Sync] User ${email} not found, checking super admin status`);
-        const superAdmins = ["ryan.fortin@mwvcaa.org", "rykwonfeezy@gmail.com"];
-        if (superAdmins.includes(email.toLowerCase())) {
-          console.log(`[Sync] Provisioning new super admin: ${email}`);
+        console.log(`[Sync] User ${normalizedEmail} not found, checking bootstrap admin access`);
+        if (isBootstrapAdmin) {
+          console.log(`[Sync] Provisioning bootstrap admin: ${normalizedEmail}`);
           db.prepare("INSERT INTO Users (id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?)").run(
-            id, email, firstName, lastName, "Active"
+            id, normalizedEmail, firstName, lastName, "Active"
           );
-          db.prepare("INSERT INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)").run(
+          db.prepare("INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)").run(
             id, "admin", "loc1"
           );
-          user = { id, email, firstName, lastName, status: "Active" };
+          user = { id, email: normalizedEmail, firstName, lastName, status: "Active" };
         } else {
-          console.warn(`[Sync] Unauthorized access attempt: ${email}`);
-          return res.status(403).json({ error: "Unauthorized. Please contact your administrator to have an account created." });
+          console.warn(`[Sync] Unauthorized access attempt: ${normalizedEmail}`);
+          return res.status(403).json({
+            error: "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
+            code: "ACCESS_NOT_PROVISIONED",
+          });
         }
       } else {
-        console.log(`[Sync] User ${email} found with ID: ${user.id}`);
+        console.log(`[Sync] User ${normalizedEmail} found with ID: ${user.id}`);
+
+        if (user.status === "Disabled") {
+          console.warn(`[Sync] Disabled account attempted sync: ${normalizedEmail}`);
+          return res.status(403).json({
+            error: "This account has been disabled. Please contact your administrator.",
+            code: "ACCOUNT_DISABLED",
+          });
+        }
         
         // Update the ID if it was a placeholder
-        if (user.id.includes("placeholder")) {
-          console.log(`[Sync] Replacing placeholder ID for: ${email}`);
+        if (String(user.id).includes("placeholder")) {
+          console.log(`[Sync] Replacing placeholder ID for: ${normalizedEmail}`);
           try {
-            db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(user.id);
-            db.prepare("DELETE FROM Users WHERE id = ?").run(user.id);
-            db.prepare("INSERT INTO Users (id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?)").run(id, email, firstName, lastName, "Active");
-            db.prepare("INSERT INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)").run(id, "admin", "loc1");
+            const replacePlaceholder = db.transaction(() => {
+              const existingAccess = db
+                .prepare("SELECT role_id, location_id FROM User_Access WHERE user_id = ?")
+                .all(user.id) as Array<{ role_id: string; location_id: string }>;
+              db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(user.id);
+              db.prepare("DELETE FROM Users WHERE id = ?").run(user.id);
+              db.prepare("INSERT INTO Users (id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?)").run(
+                id,
+                normalizedEmail,
+                firstName,
+                lastName,
+                "Active"
+              );
+              const insertAccess = db.prepare(
+                "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)"
+              );
+              if (existingAccess.length > 0) {
+                for (const row of existingAccess) {
+                  insertAccess.run(id, row.role_id, row.location_id);
+                }
+              } else if (isBootstrapAdmin) {
+                insertAccess.run(id, "admin", "loc1");
+              }
+            });
+            replacePlaceholder();
+            user = { ...user, id, email: normalizedEmail, firstName, lastName, status: "Active" };
           } catch (e) {
             console.error("[Sync] Error recreating placeholder user:", e);
           }
-          user.id = id;
         }
 
-        // Ensure super admin has access even if they already existed
-        const superAdmins = ["ryan.fortin@mwvcaa.org", "rykwonfeezy@gmail.com"];
-        if (superAdmins.includes(email.toLowerCase())) {
+        // Ensure bootstrap admin has access even if they already existed
+        if (isBootstrapAdmin) {
           const hasAdmin = db.prepare("SELECT COUNT(*) as count FROM User_Access WHERE user_id = ? AND role_id = 'admin'").get(user.id) as { count: number };
           if (hasAdmin.count === 0) {
-            console.log(`[Sync] Granting missing admin access to: ${email}`);
+            console.log(`[Sync] Granting missing admin access to: ${normalizedEmail}`);
             try {
-              db.prepare("INSERT INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)").run(
+              db.prepare("INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id) VALUES (?, ?, ?)").run(
                 user.id, "admin", "loc1"
               );
             } catch (e) {
@@ -420,19 +535,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         WHERE ua.user_id = ?
       `).all(user.id) as any[];
 
-      // Bulletproof guarantee for super admins
-      const superAdmins = ["ryan.fortin@mwvcaa.org", "rykwonfeezy@gmail.com"];
-      if (superAdmins.includes(email.toLowerCase())) {
+      // Fallback access entry for bootstrap admins if location/role join returned none
+      if (isBootstrapAdmin) {
         if (!access.find(a => a.role_id === 'admin')) {
           access.push({ role_id: 'admin', role_name: 'Super Admin', location_id: 'loc1', location_name: 'ARCHES Lodge' });
         }
       }
 
-      console.log(`[Sync] Sync successful for ${email}. Roles: ${access.map((a: any) => a.role_id).join(", ")}`);
+      console.log(`[Sync] Sync successful for ${normalizedEmail}. Roles: ${access.map((a: any) => a.role_id).join(", ")}`);
       res.json({ ...user, access });
     } catch (error: any) {
       console.error("[Sync] Critical error:", error);
-      res.status(500).json({ error: "Internal server error during synchronization", details: error.message || String(error) });
+      res.status(500).json({
+        error: "Internal server error during synchronization",
+        code: "SYNC_ERROR",
+        details: error instanceof Error ? error.message : String(error),
+      });
     }
   });
 
@@ -1288,10 +1406,99 @@ export async function startServer(port = Number(process.env.PORT) || 3000) {
   });
 }
 
+let serverlessAppPromise: Promise<express.Express> | null = null;
+let serverlessDb: Database.Database | null = null;
+
+export function getServerlessApp(options: CreateAppOptions = {}): Promise<express.Express> {
+  if (!serverlessAppPromise) {
+    serverlessAppPromise = createApp({
+      enableVite: false,
+      serveStatic: false,
+      ...options,
+    })
+      .then((app) => {
+        serverlessDb = (app.locals.db as Database.Database | undefined) ?? null;
+        return app;
+      })
+      .catch((error) => {
+        serverlessAppPromise = null;
+        serverlessDb = null;
+        throw error;
+      });
+  }
+  return serverlessAppPromise;
+}
+
+export function resetServerlessApp(): void {
+  if (serverlessDb) {
+    try {
+      serverlessDb.close();
+    } catch {
+      // Ignore close errors during reset
+    }
+  }
+  serverlessDb = null;
+  serverlessAppPromise = null;
+}
+
+export default async function handler(
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> {
+  let app: express.Express;
+  try {
+    app = await getServerlessApp();
+  } catch (error) {
+    console.error("[Serverless] Failed to initialize Express app:", error);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: "Server initialization failed. Please try again later.",
+          code: "SERVER_INIT_ERROR",
+        })
+      );
+    }
+    return;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      res.off("finish", onDone);
+      res.off("close", onDone);
+      res.off("error", onError);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+
+    res.once("finish", onDone);
+    res.once("close", onDone);
+    res.once("error", onError);
+
+    app(req as express.Request, res as express.Response);
+
+    if (res.writableEnded) {
+      onDone();
+    }
+  });
+}
+
 const isDirectRun = (() => {
+  if (isServerlessEnvironment()) return false;
   const entry = process.argv[1];
   if (!entry) return false;
-  return path.resolve(entry) === path.resolve(__filename);
+  try {
+    return path.resolve(entry) === path.resolve(__filename);
+  } catch {
+    return false;
+  }
 })();
 
 if (isDirectRun && process.env.NODE_ENV !== "test") {

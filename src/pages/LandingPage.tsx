@@ -5,7 +5,7 @@ import {
   ShieldAlert, Users, MapPin, BarChart3, ArrowRight, 
   CheckCircle2, Zap, Layout, Sparkles,
   Warehouse, Wrench, Building2, UserCircle,
-  Shield, Lock, Database, MessageSquare,
+  Shield, Lock, LogOut, Database, MessageSquare,
   DollarSign, Settings,
   Award, Target, 
   Play, Quote, Menu, X,
@@ -420,7 +420,7 @@ import {
   
   
   } from "lucide-react";
-import { SignedIn, SignedOut, SignInButton } from "@clerk/clerk-react";
+import { SignedIn, SignedOut, SignInButton, SignOutButton, UserButton } from "@clerk/clerk-react";
 
 // Custom hook for counting animation
 function useCountUp(end: number, duration: number = 2000, startOnView: boolean = true) {
@@ -868,7 +868,7 @@ export default function LandingPage() {
             <a href="#pricing" className="text-sm font-medium text-zinc-600 hover:text-blue-600 transition-colors">Pricing</a>
           </div>
           
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-3 sm:gap-4">
             <SignedOut>
               <SignInButton mode="modal" forceRedirectUrl="/router">
                 <button className="hidden md:block text-sm font-semibold hover:text-blue-600 transition-colors">Sign In</button>
@@ -879,9 +879,28 @@ export default function LandingPage() {
                 </button>
               </SignInButton>
             </SignedOut>
+            <SignedIn>
+              <Link
+                to="/router"
+                className="hidden sm:inline-flex items-center px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-bold hover:bg-blue-700 transition-all shadow-sm hover:shadow-md"
+              >
+                Dashboard
+              </Link>
+              <SignOutButton redirectUrl="/">
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-zinc-200 text-zinc-700 rounded-lg text-sm font-semibold hover:bg-zinc-50 hover:text-zinc-900 transition-colors"
+                >
+                  <LogOut size={15} />
+                  Sign Out
+                </button>
+              </SignOutButton>
+              <UserButton afterSignOutUrl="/" />
+            </SignedIn>
             <button 
               className="md:hidden p-2"
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+              aria-label="Toggle navigation menu"
             >
               {mobileMenuOpen ? <X size={24} /> : <Menu size={24} />}
             </button>
@@ -903,6 +922,27 @@ export default function LandingPage() {
                 <a href="#compliance" className="block text-sm font-medium text-zinc-600" onClick={() => setMobileMenuOpen(false)}>Compliance</a>
                 <a href="#ai" className="block text-sm font-medium text-zinc-600" onClick={() => setMobileMenuOpen(false)}>AI Agents</a>
                 <a href="#pricing" className="block text-sm font-medium text-zinc-600" onClick={() => setMobileMenuOpen(false)}>Pricing</a>
+                <SignedIn>
+                  <div className="pt-3 border-t border-zinc-100 flex flex-col gap-2">
+                    <Link
+                      to="/router"
+                      onClick={() => setMobileMenuOpen(false)}
+                      className="w-full text-center px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-bold hover:bg-blue-700 transition-colors"
+                    >
+                      Enter Dashboard
+                    </Link>
+                    <SignOutButton redirectUrl="/">
+                      <button
+                        type="button"
+                        onClick={() => setMobileMenuOpen(false)}
+                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 bg-white border border-zinc-200 text-zinc-700 rounded-lg text-sm font-semibold hover:bg-zinc-50 transition-colors"
+                      >
+                        <LogOut size={15} />
+                        Sign Out / Switch Account
+                      </button>
+                    </SignOutButton>
+                  </div>
+                </SignedIn>
               </div>
             </motion.div>
           )}
@@ -962,7 +1002,7 @@ export default function LandingPage() {
               ActionOS is a purpose-built operations platform in active development for homeless services agencies, shelters, and community action organizations. Unite staff workflows, modular dashboards, and human-reviewed AI tools in one workspace.
             </p>
             
-            <div className="flex flex-col sm:flex-row gap-4 mb-8">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap gap-4 mb-8">
               <SignedOut>
                 <SignInButton mode="modal" forceRedirectUrl="/router">
                   <motion.button 
@@ -986,6 +1026,17 @@ export default function LandingPage() {
                     <ArrowRight className="group-hover:translate-x-1 transition-transform" />
                   </motion.button>
                 </Link>
+                <SignOutButton redirectUrl="/">
+                  <motion.button
+                    type="button"
+                    whileHover={{ scale: 1.02 }}
+                    whileTap={{ scale: 0.98 }}
+                    className="px-6 py-4 bg-white text-zinc-700 border-2 border-zinc-200 rounded-xl font-bold text-lg hover:border-red-300 hover:text-red-600 transition-all flex items-center justify-center gap-2"
+                  >
+                    <LogOut size={20} />
+                    Switch Account
+                  </motion.button>
+                </SignOutButton>
               </SignedIn>
               
               <motion.a 
