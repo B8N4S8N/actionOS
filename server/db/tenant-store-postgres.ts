@@ -343,53 +343,54 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
       async (tx) => {
         const exec = asPgTx(tx);
 
-        const [orgFacilities, assignments, extraRoles, primaryRoleRows] = await Promise.all([
-          exec
-            .select({
-              id: facilities.id,
-              name: facilities.name,
-            })
-            .from(facilities)
-            .where(eq(facilities.organizationId, orgId))
-            .orderBy(asc(facilities.createdAt)),
-          exec
-            .select({
-              facilityId: facilityAssignments.facilityId,
-              facilityName: facilities.name,
-              roleKey: roleDefinitions.key,
-              roleName: roleDefinitions.name,
-            })
-            .from(facilityAssignments)
-            .innerJoin(facilities, eq(facilityAssignments.facilityId, facilities.id))
-            .leftJoin(roleDefinitions, eq(facilityAssignments.roleId, roleDefinitions.id))
-            .where(
-              and(
-                eq(facilityAssignments.organizationId, orgId),
-                eq(facilityAssignments.membershipId, membership.id)
-              )
-            ),
-          exec
-            .select({
-              roleKey: roleDefinitions.key,
-              roleName: roleDefinitions.name,
-            })
-            .from(membershipRoles)
-            .innerJoin(roleDefinitions, eq(membershipRoles.roleId, roleDefinitions.id))
-            .where(
-              and(
-                eq(membershipRoles.organizationId, orgId),
-                eq(membershipRoles.membershipId, membership.id)
-              )
-            ),
-          exec
-            .select({
-              roleKey: roleDefinitions.key,
-              roleName: roleDefinitions.name,
-            })
-            .from(roleDefinitions)
-            .where(eq(roleDefinitions.id, membership.roleId))
-            .limit(1),
-        ]);
+        const orgFacilities = await exec
+          .select({
+            id: facilities.id,
+            name: facilities.name,
+          })
+          .from(facilities)
+          .where(eq(facilities.organizationId, orgId))
+          .orderBy(asc(facilities.createdAt));
+
+        const assignments = await exec
+          .select({
+            facilityId: facilityAssignments.facilityId,
+            facilityName: facilities.name,
+            roleKey: roleDefinitions.key,
+            roleName: roleDefinitions.name,
+          })
+          .from(facilityAssignments)
+          .innerJoin(facilities, eq(facilityAssignments.facilityId, facilities.id))
+          .leftJoin(roleDefinitions, eq(facilityAssignments.roleId, roleDefinitions.id))
+          .where(
+            and(
+              eq(facilityAssignments.organizationId, orgId),
+              eq(facilityAssignments.membershipId, membership.id)
+            )
+          );
+
+        const extraRoles = await exec
+          .select({
+            roleKey: roleDefinitions.key,
+            roleName: roleDefinitions.name,
+          })
+          .from(membershipRoles)
+          .innerJoin(roleDefinitions, eq(membershipRoles.roleId, roleDefinitions.id))
+          .where(
+            and(
+              eq(membershipRoles.organizationId, orgId),
+              eq(membershipRoles.membershipId, membership.id)
+            )
+          );
+
+        const primaryRoleRows = await exec
+          .select({
+            roleKey: roleDefinitions.key,
+            roleName: roleDefinitions.name,
+          })
+          .from(roleDefinitions)
+          .where(eq(roleDefinitions.id, membership.roleId))
+          .limit(1);
 
         const primaryRole = primaryRoleRows[0] ?? extraRoles[0] ?? null;
         if (!primaryRole) {
@@ -498,45 +499,45 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
         resolvedOrgId,
         async (tx) => {
           const exec = asPgTx(tx);
-          const [orgRows, facRows, entRows] = await Promise.all([
-            exec
-              .select({
-                id: organizations.id,
-                name: organizations.name,
-                slug: organizations.slug,
-                planTier: organizations.planTier,
-                subscriptionStatus: organizations.subscriptionStatus,
-                organizationType: organizations.organizationType,
-                timezone: organizations.timezone,
-              })
-              .from(organizations)
-              .where(eq(organizations.id, resolvedOrgId))
-              .limit(1),
-            isOrgWide
-              ? exec
-                  .select({
-                    id: facilities.id,
-                    name: facilities.name,
-                    type: facilities.facilityType,
-                    address: facilities.address,
-                  })
-                  .from(facilities)
-                  .where(eq(facilities.organizationId, resolvedOrgId))
-                  .orderBy(asc(facilities.createdAt))
-              : Promise.resolve([]),
-            exec
-              .select({
-                moduleKey: moduleEntitlements.moduleKey,
-              })
-              .from(moduleEntitlements)
-              .where(
-                and(
-                  eq(moduleEntitlements.organizationId, resolvedOrgId),
-                  eq(moduleEntitlements.enabled, true)
-                )
+          const orgRows = await exec
+            .select({
+              id: organizations.id,
+              name: organizations.name,
+              slug: organizations.slug,
+              planTier: organizations.planTier,
+              subscriptionStatus: organizations.subscriptionStatus,
+              organizationType: organizations.organizationType,
+              timezone: organizations.timezone,
+            })
+            .from(organizations)
+            .where(eq(organizations.id, resolvedOrgId))
+            .limit(1);
+
+          const facRows = isOrgWide
+            ? await exec
+                .select({
+                  id: facilities.id,
+                  name: facilities.name,
+                  type: facilities.facilityType,
+                  address: facilities.address,
+                })
+                .from(facilities)
+                .where(eq(facilities.organizationId, resolvedOrgId))
+                .orderBy(asc(facilities.createdAt))
+            : [];
+
+          const entRows = await exec
+            .select({
+              moduleKey: moduleEntitlements.moduleKey,
+            })
+            .from(moduleEntitlements)
+            .where(
+              and(
+                eq(moduleEntitlements.organizationId, resolvedOrgId),
+                eq(moduleEntitlements.enabled, true)
               )
-              .orderBy(asc(moduleEntitlements.moduleKey)),
-          ]);
+            )
+            .orderBy(asc(moduleEntitlements.moduleKey));
 
           return {
             orgRow: orgRows[0] ?? null,
@@ -1419,14 +1420,16 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
         inviteRow.organizationId,
         async (tx) => {
           const exec = asPgTx(tx);
-          const [orgRows, roleRow] = await Promise.all([
-            exec
-              .select({ name: organizations.name })
-              .from(organizations)
-              .where(eq(organizations.id, inviteRow.organizationId))
-              .limit(1),
-            findSystemOrOrgRole(exec, inviteRow.role, inviteRow.organizationId),
-          ]);
+          const orgRows = await exec
+            .select({ name: organizations.name })
+            .from(organizations)
+            .where(eq(organizations.id, inviteRow.organizationId))
+            .limit(1);
+          const roleRow = await findSystemOrOrgRole(
+            exec,
+            inviteRow.role,
+            inviteRow.organizationId
+          );
           return {
             orgName: orgRows[0]?.name ?? null,
             roleName: roleRow?.name ?? null,
@@ -1682,36 +1685,35 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
               )
             );
 
-          const [rows, roles] = await Promise.all([
-            exec
-              .select({
-                id: organizationInvitations.id,
-                organizationId: organizationInvitations.organizationId,
-                email: organizationInvitations.email,
-                role: organizationInvitations.role,
-                facilityIds: organizationInvitations.facilityIds,
-                invitedBy: organizationInvitations.invitedBy,
-                status: organizationInvitations.status,
-                expiresAt: organizationInvitations.expiresAt,
-                acceptedAt: organizationInvitations.acceptedAt,
-                createdAt: organizationInvitations.createdAt,
-              })
-              .from(organizationInvitations)
-              .where(eq(organizationInvitations.organizationId, organizationId))
-              .orderBy(desc(organizationInvitations.createdAt)),
-            exec
-              .select({
-                key: roleDefinitions.key,
-                name: roleDefinitions.name,
-              })
-              .from(roleDefinitions)
-              .where(
-                or(
-                  isNull(roleDefinitions.organizationId),
-                  eq(roleDefinitions.organizationId, organizationId)
-                )
-              ),
-          ]);
+          const rows = await exec
+            .select({
+              id: organizationInvitations.id,
+              organizationId: organizationInvitations.organizationId,
+              email: organizationInvitations.email,
+              role: organizationInvitations.role,
+              facilityIds: organizationInvitations.facilityIds,
+              invitedBy: organizationInvitations.invitedBy,
+              status: organizationInvitations.status,
+              expiresAt: organizationInvitations.expiresAt,
+              acceptedAt: organizationInvitations.acceptedAt,
+              createdAt: organizationInvitations.createdAt,
+            })
+            .from(organizationInvitations)
+            .where(eq(organizationInvitations.organizationId, organizationId))
+            .orderBy(desc(organizationInvitations.createdAt));
+
+          const roles = await exec
+            .select({
+              key: roleDefinitions.key,
+              name: roleDefinitions.name,
+            })
+            .from(roleDefinitions)
+            .where(
+              or(
+                isNull(roleDefinitions.organizationId),
+                eq(roleDefinitions.organizationId, organizationId)
+              )
+            );
 
           const roleNameByKey = new Map(roles.map((r) => [r.key, r.name]));
 
@@ -2374,34 +2376,33 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
         organizationId,
         async (tx) => {
           const exec = asPgTx(tx);
-          const [memberRows, extraRoleRows] = await Promise.all([
-            exec
-              .select({
-                membershipId: organizationMemberships.id,
-                userId: users.id,
-                clerkUserId: users.clerkUserId,
-                email: users.email,
-                firstName: users.firstName,
-                lastName: users.lastName,
-                status: users.status,
-                primaryRoleKey: roleDefinitions.key,
-                primaryRoleName: roleDefinitions.name,
-              })
-              .from(organizationMemberships)
-              .innerJoin(users, eq(organizationMemberships.userId, users.id))
-              .innerJoin(roleDefinitions, eq(organizationMemberships.roleId, roleDefinitions.id))
-              .where(eq(organizationMemberships.organizationId, organizationId))
-              .orderBy(sql`LOWER(${users.email}) ASC`),
-            exec
-              .select({
-                membershipId: membershipRoles.membershipId,
-                roleKey: roleDefinitions.key,
-                roleName: roleDefinitions.name,
-              })
-              .from(membershipRoles)
-              .innerJoin(roleDefinitions, eq(membershipRoles.roleId, roleDefinitions.id))
-              .where(eq(membershipRoles.organizationId, organizationId)),
-          ]);
+          const memberRows = await exec
+            .select({
+              membershipId: organizationMemberships.id,
+              userId: users.id,
+              clerkUserId: users.clerkUserId,
+              email: users.email,
+              firstName: users.firstName,
+              lastName: users.lastName,
+              status: users.status,
+              primaryRoleKey: roleDefinitions.key,
+              primaryRoleName: roleDefinitions.name,
+            })
+            .from(organizationMemberships)
+            .innerJoin(users, eq(organizationMemberships.userId, users.id))
+            .innerJoin(roleDefinitions, eq(organizationMemberships.roleId, roleDefinitions.id))
+            .where(eq(organizationMemberships.organizationId, organizationId))
+            .orderBy(sql`LOWER(${users.email}) ASC`);
+
+          const extraRoleRows = await exec
+            .select({
+              membershipId: membershipRoles.membershipId,
+              roleKey: roleDefinitions.key,
+              roleName: roleDefinitions.name,
+            })
+            .from(membershipRoles)
+            .innerJoin(roleDefinitions, eq(membershipRoles.roleId, roleDefinitions.id))
+            .where(eq(membershipRoles.organizationId, organizationId));
 
           const extraByMembership = new Map<
             string,
@@ -2516,37 +2517,36 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
         organizationId,
         async (tx) => {
           const exec = asPgTx(tx);
-          const [memberRows, assignmentRows] = await Promise.all([
-            exec
-              .select({
-                membershipId: organizationMemberships.id,
-                id: users.id,
-                organizationId: organizationMemberships.organizationId,
-                email: users.email,
-                firstName: users.firstName,
-                lastName: users.lastName,
-                status: users.status,
-                roleKey: roleDefinitions.key,
-                roleName: roleDefinitions.name,
-              })
-              .from(organizationMemberships)
-              .innerJoin(users, eq(organizationMemberships.userId, users.id))
-              .innerJoin(roleDefinitions, eq(organizationMemberships.roleId, roleDefinitions.id))
-              .where(eq(organizationMemberships.organizationId, organizationId))
-              .orderBy(sql`LOWER(${users.email}) ASC`),
-            exec
-              .select({
-                membershipId: facilityAssignments.membershipId,
-                facilityId: facilities.id,
-                facilityName: facilities.name,
-                roleKey: roleDefinitions.key,
-                roleName: roleDefinitions.name,
-              })
-              .from(facilityAssignments)
-              .innerJoin(facilities, eq(facilityAssignments.facilityId, facilities.id))
-              .leftJoin(roleDefinitions, eq(facilityAssignments.roleId, roleDefinitions.id))
-              .where(eq(facilityAssignments.organizationId, organizationId)),
-          ]);
+          const memberRows = await exec
+            .select({
+              membershipId: organizationMemberships.id,
+              id: users.id,
+              organizationId: organizationMemberships.organizationId,
+              email: users.email,
+              firstName: users.firstName,
+              lastName: users.lastName,
+              status: users.status,
+              roleKey: roleDefinitions.key,
+              roleName: roleDefinitions.name,
+            })
+            .from(organizationMemberships)
+            .innerJoin(users, eq(organizationMemberships.userId, users.id))
+            .innerJoin(roleDefinitions, eq(organizationMemberships.roleId, roleDefinitions.id))
+            .where(eq(organizationMemberships.organizationId, organizationId))
+            .orderBy(sql`LOWER(${users.email}) ASC`);
+
+          const assignmentRows = await exec
+            .select({
+              membershipId: facilityAssignments.membershipId,
+              facilityId: facilities.id,
+              facilityName: facilities.name,
+              roleKey: roleDefinitions.key,
+              roleName: roleDefinitions.name,
+            })
+            .from(facilityAssignments)
+            .innerJoin(facilities, eq(facilityAssignments.facilityId, facilities.id))
+            .leftJoin(roleDefinitions, eq(facilityAssignments.roleId, roleDefinitions.id))
+            .where(eq(facilityAssignments.organizationId, organizationId));
 
           const assignmentsByMembership = new Map<
             string,
@@ -2811,46 +2811,47 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
           async (tx) => {
             const exec = asPgTx(tx);
 
-            const [memberRows, facRows, acceptedInviteRows, entRows] = await Promise.all([
-              exec
-                .select({
-                  membershipId: organizationMemberships.id,
-                  userId: users.id,
-                  email: users.email,
-                  userStatus: users.status,
-                  membershipStatus: organizationMemberships.status,
-                  roleKey: roleDefinitions.key,
-                })
-                .from(organizationMemberships)
-                .innerJoin(users, eq(organizationMemberships.userId, users.id))
-                .innerJoin(roleDefinitions, eq(organizationMemberships.roleId, roleDefinitions.id))
-                .where(eq(organizationMemberships.organizationId, org.id))
-                .orderBy(asc(organizationMemberships.createdAt)),
-              exec
-                .select({ id: facilities.id })
-                .from(facilities)
-                .where(eq(facilities.organizationId, org.id))
-                .orderBy(asc(facilities.createdAt))
-                .limit(1),
-              exec
-                .select({ email: organizationInvitations.email })
-                .from(organizationInvitations)
-                .where(
-                  and(
-                    eq(organizationInvitations.organizationId, org.id),
-                    eq(organizationInvitations.status, "accepted")
-                  )
-                ),
-              exec
-                .select({ moduleKey: moduleEntitlements.moduleKey })
-                .from(moduleEntitlements)
-                .where(
-                  and(
-                    eq(moduleEntitlements.organizationId, org.id),
-                    eq(moduleEntitlements.enabled, true)
-                  )
-                ),
-            ]);
+            const memberRows = await exec
+              .select({
+                membershipId: organizationMemberships.id,
+                userId: users.id,
+                email: users.email,
+                userStatus: users.status,
+                membershipStatus: organizationMemberships.status,
+                roleKey: roleDefinitions.key,
+              })
+              .from(organizationMemberships)
+              .innerJoin(users, eq(organizationMemberships.userId, users.id))
+              .innerJoin(roleDefinitions, eq(organizationMemberships.roleId, roleDefinitions.id))
+              .where(eq(organizationMemberships.organizationId, org.id))
+              .orderBy(asc(organizationMemberships.createdAt));
+
+            const facRows = await exec
+              .select({ id: facilities.id })
+              .from(facilities)
+              .where(eq(facilities.organizationId, org.id))
+              .orderBy(asc(facilities.createdAt))
+              .limit(1);
+
+            const acceptedInviteRows = await exec
+              .select({ email: organizationInvitations.email })
+              .from(organizationInvitations)
+              .where(
+                and(
+                  eq(organizationInvitations.organizationId, org.id),
+                  eq(organizationInvitations.status, "accepted")
+                )
+              );
+
+            const entRows = await exec
+              .select({ moduleKey: moduleEntitlements.moduleKey })
+              .from(moduleEntitlements)
+              .where(
+                and(
+                  eq(moduleEntitlements.organizationId, org.id),
+                  eq(moduleEntitlements.enabled, true)
+                )
+              );
 
             const hasValidAdmin = memberRows.some(
               (m) =>

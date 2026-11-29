@@ -29,6 +29,13 @@
       "when": 1795950000000,
       "tag": "0003_auth_tenant_dashboard_persistence",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796000000000,
+      "tag": "0004_rls_security_hardening",
+      "breakpoints": true
     }
   ]
 }
