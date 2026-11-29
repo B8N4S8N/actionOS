@@ -2,28 +2,28 @@ import crypto from "crypto";
 import type Database from "better-sqlite3";
 import { Router, type Request, type Response } from "express";
 import {
-  getAuthContext,
-  verifyFacilityAccess,
-  type AuthGuards,
-} from "../middleware/auth.js";
+  OperationalStoreError,
+  resolveOperationalStore,
+  type OperationalStore,
+  type UpdateClientFields,
+} from "../db/operational-store.js";
+import { isDatabaseConnectionError } from "../db/postgres.js";
+import { getAuthContext, type AuthGuards } from "../middleware/auth.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
 import { validate } from "../middleware/validate.js";
 import { createAuditService, type AuditService } from "../services/audit.js";
 import {
-  assignClientToCaseload,
   decryptClientRecord,
-  ensureCaseloadSchema,
   formatMinimalClientLookupRow,
   hasOrgWideClientOverride,
-  verifyClientCaseloadAccess,
 } from "../services/caseload.js";
 import {
   decryptLegacyCompatible,
   encryptField,
   encryptNullable,
   findPresentClientPhiFields,
-  getPhiGateStatus,
-  isPhiEnabled,
+  getPhiGateStatusAsync,
+  isPhiEnabledAsync,
   PHI_DISABLED_MESSAGE,
   PhiCryptoError,
   SENSITIVE_CLIENT_PHI_FIELDS,
@@ -45,6 +45,19 @@ function handleRouteCryptoError(res: Response, error: unknown, fallbackMessage: 
       code: error.code,
     });
   }
+  if (error instanceof OperationalStoreError) {
+    return res.status(error.status).json({
+      error: error.message,
+      code: error.code,
+      ...(error.extra ?? {}),
+    });
+  }
+  if (isDatabaseConnectionError(error)) {
+    return res.status(503).json({
+      error: "Database is temporarily unavailable. Please try again shortly.",
+      code: "DATABASE_UNREACHABLE",
+    });
+  }
   console.error("[Clients] Unexpected error:", error);
   return res.status(500).json({
     error: fallbackMessage,
@@ -53,18 +66,26 @@ function handleRouteCryptoError(res: Response, error: unknown, fallbackMessage: 
 }
 
 export function createClientsRouter(
-  db: Database.Database,
+  storeOrDb: OperationalStore | Database.Database,
   guards: AuthGuards,
   explicitAuditService?: AuditService
 ): Router {
+  const store = resolveOperationalStore(storeOrDb);
   const router = Router();
-  ensureCaseloadSchema(db);
-  const fallbackAuditService = createAuditService({ sqliteDb: db });
+  const fallbackAuditService = store.sqliteDb
+    ? createAuditService({ sqliteDb: store.sqliteDb })
+    : null;
 
-  const resolveAuditService = (req: Request): AuditService =>
-    explicitAuditService ??
-    (req.app?.locals?.auditService as AuditService | undefined) ??
-    fallbackAuditService;
+  const resolveAuditService = (req: Request): AuditService => {
+    const svc =
+      explicitAuditService ??
+      (req.app?.locals?.auditService as AuditService | undefined) ??
+      fallbackAuditService;
+    if (!svc) {
+      throw new Error("AuditService is required when running clients router on PostgreSQL.");
+    }
+    return svc;
+  };
 
   const recordAudit = async (
     req: Request,
@@ -99,10 +120,14 @@ export function createClientsRouter(
     guards.requireAuth,
     guards.requireTenant,
     guards.requireCapability("client:read"),
-    (_req, res) => {
-      const authContext = getAuthContext(res);
-      const status = getPhiGateStatus(db, authContext.organizationId);
-      return res.json(status);
+    async (_req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const status = await getPhiGateStatusAsync(store, authContext.organizationId);
+        return res.json(status);
+      } catch (error) {
+        return handleRouteCryptoError(res, error, "Failed to load PHI status.");
+      }
     }
   );
 
@@ -130,69 +155,11 @@ export function createClientsRouter(
         const q = (query.q ?? "").trim();
         const limit = Math.min(Math.max(Number(query.limit) || 25, 1), 50);
 
-        const conditions: string[] = ["c.organization_id = ?"];
-        const params: unknown[] = [
-          authContext.organizationId,
-          authContext.userId,
-          authContext.userId,
-          authContext.organizationId,
-          authContext.organizationId,
-        ];
-
-        if (q) {
-          conditions.push(
-            "(LOWER(c.firstName) LIKE ? OR LOWER(c.lastName) LIKE ? OR LOWER(c.firstName || ' ' || c.lastName) LIKE ?)"
-          );
-          const pattern = `%${q.toLowerCase()}%`;
-          params.push(pattern, pattern, pattern);
-        }
-
-        if (query.facility_id) {
-          conditions.push("COALESCE(cr.location_id, c.primary_facility_id) = ?");
-          params.push(query.facility_id);
-        }
-
-        params.push(limit);
-
-        const rows = db
-          .prepare(
-            `
-            SELECT
-              c.id,
-              c.firstName,
-              c.lastName,
-              COALESCE(c.status, 'active') as status,
-              COALESCE(cr.location_id, c.primary_facility_id) as facility_id,
-              l.name as facility_name,
-              CASE
-                WHEN c.assigned_case_manager_id = ? OR EXISTS (
-                  SELECT 1 FROM Case_Assignments ca
-                  WHERE ca.client_id = c.id
-                    AND ca.organization_id = c.organization_id
-                    AND ca.staff_user_id = ?
-                    AND ca.active = 1
-                ) THEN 1
-                ELSE 0
-              END as assigned_to_me
-            FROM Clients c
-            LEFT JOIN Client_Roster cr
-              ON c.id = cr.client_id AND cr.check_out_date IS NULL AND cr.organization_id = ?
-            LEFT JOIN Locations l
-              ON COALESCE(cr.location_id, c.primary_facility_id) = l.id AND l.organization_id = ?
-            WHERE ${conditions.join(" AND ")}
-            ORDER BY c.created_at DESC
-            LIMIT ?
-          `
-          )
-          .all(...params) as Array<{
-          id: string;
-          firstName: string;
-          lastName: string;
-          status: string | null;
-          facility_id: string | null;
-          facility_name: string | null;
-          assigned_to_me: number;
-        }>;
+        const rows = await store.lookupClientsMinimal(authContext, {
+          query: q || undefined,
+          facilityId: query.facility_id ?? null,
+          limit,
+        });
 
         const minimalResults = rows.map(formatMinimalClientLookupRow);
 
@@ -233,53 +200,10 @@ export function createClientsRouter(
         };
         const orgWide = hasOrgWideClientOverride(authContext);
 
-        const conditions: string[] = ["c.organization_id = ?"];
-        const params: unknown[] = [authContext.organizationId, authContext.organizationId];
-
-        if (!orgWide) {
-          conditions.push(
-            `(c.assigned_case_manager_id = ? OR EXISTS (
-              SELECT 1 FROM Case_Assignments ca
-              WHERE ca.client_id = c.id
-                AND ca.organization_id = c.organization_id
-                AND ca.staff_user_id = ?
-                AND ca.active = 1
-            ))`
-          );
-          params.push(authContext.userId, authContext.userId);
-        }
-
-        if (query.search && query.search.trim().length > 0) {
-          const pattern = `%${query.search.trim().toLowerCase()}%`;
-          conditions.push(
-            "(LOWER(c.firstName) LIKE ? OR LOWER(c.lastName) LIKE ? OR LOWER(c.firstName || ' ' || c.lastName) LIKE ?)"
-          );
-          params.push(pattern, pattern, pattern);
-        }
-
-        if (query.facility_id && query.facility_id.trim().length > 0) {
-          conditions.push("COALESCE(cr.location_id, c.primary_facility_id) = ?");
-          params.push(query.facility_id.trim());
-        }
-
-        const rawClients = db
-          .prepare(
-            `
-            SELECT
-              c.*,
-              r.room_number,
-              l.name as location_name,
-              COALESCE(cr.location_id, c.primary_facility_id) as facility_id
-            FROM Clients c
-            LEFT JOIN Client_Roster cr
-              ON c.id = cr.client_id AND cr.check_out_date IS NULL AND cr.organization_id = ?
-            LEFT JOIN Rooms r ON cr.room_id = r.id
-            LEFT JOIN Locations l ON COALESCE(cr.location_id, c.primary_facility_id) = l.id
-            WHERE ${conditions.join(" AND ")}
-            ORDER BY c.created_at DESC
-          `
-          )
-          .all(...params) as Array<Record<string, unknown>>;
+        const rawClients = await store.listClients(authContext, orgWide, {
+          search: query.search,
+          facilityId: query.facility_id ?? null,
+        });
 
         const clients = rawClients.map((row) => decryptClientRecord(row));
 
@@ -313,7 +237,12 @@ export function createClientsRouter(
     async (req, res) => {
       try {
         const authContext = getAuthContext(res);
-        const access = verifyClientCaseloadAccess(db, authContext, req.params.id);
+        const orgWide = hasOrgWideClientOverride(authContext);
+        const access = await store.verifyClientCaseloadAccess(
+          authContext,
+          req.params.id,
+          orgWide
+        );
 
         if (!access.ok || !access.client) {
           if (access.code === "FORBIDDEN_CASELOAD") {
@@ -330,40 +259,18 @@ export function createClientsRouter(
           });
         }
 
-        const roster = db
-          .prepare(
-            `
-            SELECT cr.location_id, r.room_number, l.name as location_name
-            FROM Client_Roster cr
-            LEFT JOIN Rooms r ON cr.room_id = r.id
-            LEFT JOIN Locations l ON cr.location_id = l.id
-            WHERE cr.client_id = ? AND cr.organization_id = ? AND cr.check_out_date IS NULL
-            LIMIT 1
-          `
-          )
-          .get(req.params.id, authContext.organizationId) as
-          | { location_id?: string | null; room_number?: string | null; location_name?: string | null }
-          | undefined;
-
-        const assignments = db
-          .prepare(
-            `
-            SELECT ca.id, ca.staff_user_id, ca.role_in_case, ca.facility_id, ca.assigned_at,
-                   u.firstName, u.lastName, u.email
-            FROM Case_Assignments ca
-            LEFT JOIN Users u ON ca.staff_user_id = u.id
-            WHERE ca.client_id = ? AND ca.organization_id = ? AND ca.active = 1
-            ORDER BY ca.assigned_at ASC
-          `
-          )
-          .all(req.params.id, authContext.organizationId);
+        const extra = await store.getClientDetailExtra(
+          authContext.organizationId,
+          req.params.id,
+          access.client.primary_facility_id ?? null
+        );
 
         const decrypted = decryptClientRecord({
           ...access.client,
-          room_number: roster?.room_number ?? null,
-          location_name: roster?.location_name ?? null,
-          facility_id: roster?.location_id ?? access.client.primary_facility_id ?? null,
-          assignments,
+          room_number: extra.room_number,
+          location_name: extra.location_name,
+          facility_id: extra.facility_id,
+          assignments: extra.assignments,
         });
 
         await recordAudit(req, {
@@ -372,7 +279,7 @@ export function createClientsRouter(
           resourceId: access.client.id,
           metadata: {
             operation: "detail",
-            scope: hasOrgWideClientOverride(authContext) ? "org_wide" : "caseload",
+            scope: orgWide ? "org_wide" : "caseload",
           },
         });
 
@@ -400,7 +307,7 @@ export function createClientsRouter(
         const body = req.body as Record<string, unknown>;
         const phiFields = findPresentClientPhiFields(body);
 
-        if (phiFields.length > 0 && !isPhiEnabled(db, authContext.organizationId)) {
+        if (phiFields.length > 0 && !(await isPhiEnabledAsync(store, authContext.organizationId))) {
           await recordAudit(req, {
             action: "PHI_WRITE_BLOCKED",
             resourceType: "client",
@@ -423,7 +330,10 @@ export function createClientsRouter(
           null;
 
         if (typeof body.primary_facility_id === "string" && body.primary_facility_id.trim()) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, body.primary_facility_id);
+          const facilityCheck = await store.verifyFacilityAccess(
+            authContext,
+            body.primary_facility_id
+          );
           if (!facilityCheck.ok) {
             return res.status(facilityCheck.status ?? 403).json({
               error: facilityCheck.error,
@@ -438,62 +348,45 @@ export function createClientsRouter(
           body.assigned_case_manager_id.trim() &&
           hasOrgWideClientOverride(authContext)
         ) {
-          const targetStaff = db
-            .prepare("SELECT id FROM Users WHERE id = ? AND organization_id = ?")
-            .get(body.assigned_case_manager_id.trim(), authContext.organizationId) as
-            | { id: string }
-            | undefined;
-          if (!targetStaff) {
+          const targetStaff = await store.getOrganizationUserById(
+            authContext.organizationId,
+            body.assigned_case_manager_id.trim()
+          );
+          if (!targetStaff.exists || !targetStaff.inOrganization || !targetStaff.user) {
             return res.status(404).json({
               error: "Assigned case manager was not found in this organization.",
               code: "STAFF_NOT_FOUND",
             });
           }
-          assignedCaseManagerId = targetStaff.id;
+          assignedCaseManagerId = targetStaff.user.id;
         }
 
         const id = crypto.randomUUID();
         const emailVal =
           typeof body.email === "string" && body.email.trim().length > 0 ? body.email.trim() : null;
 
-        db.prepare(
-          `
-          INSERT INTO Clients (
-            id, organization_id, firstName, lastName, animal_info, summary,
-            dob, gender, identity, phone, email, medical_issues,
-            addictions, medications, hmis_id, image_url, roi_status,
-            assigned_case_manager_id, primary_facility_id, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-        ).run(
+        await store.createClient({
           id,
-          authContext.organizationId,
-          body.firstName as string,
-          body.lastName as string,
-          (body.animal_info as string | null) || null,
-          encryptNullable(body.summary as string | null),
-          encryptNullable(body.dob as string | null),
-          (body.gender as string | null) || null,
-          (body.identity as string | null) || null,
-          encryptNullable(body.phone as string | null),
-          encryptNullable(emailVal),
-          encryptNullable(body.medical_issues as string | null),
-          encryptNullable(body.addictions as string | null),
-          encryptNullable(body.medications as string | null),
-          encryptNullable(body.hmis_id as string | null),
-          (body.image_url as string | null) || null,
-          (body.roi_status as string | null) || "None",
+          organizationId: authContext.organizationId,
+          firstName: body.firstName as string,
+          lastName: body.lastName as string,
+          animalInfo: (body.animal_info as string | null) || null,
+          summary: encryptNullable(body.summary as string | null),
+          dob: encryptNullable(body.dob as string | null),
+          gender: (body.gender as string | null) || null,
+          identity: (body.identity as string | null) || null,
+          phone: encryptNullable(body.phone as string | null),
+          email: encryptNullable(emailVal),
+          medicalIssues: encryptNullable(body.medical_issues as string | null),
+          addictions: encryptNullable(body.addictions as string | null),
+          medications: encryptNullable(body.medications as string | null),
+          hmisId: encryptNullable(body.hmis_id as string | null),
+          imageUrl: (body.image_url as string | null) || null,
+          roiStatus: (body.roi_status as string | null) || "None",
+          tags: (body.tags as string | null) || null,
           assignedCaseManagerId,
           primaryFacilityId,
-          (body.status as string | null) || "active"
-        );
-
-        assignClientToCaseload(db, {
-          organizationId: authContext.organizationId,
-          clientId: id,
-          staffUserId: assignedCaseManagerId,
-          facilityId: primaryFacilityId,
-          roleInCase: "primary",
+          status: (body.status as string | null) || "active",
           assignedBy: authContext.userId,
         });
 
@@ -534,7 +427,11 @@ export function createClientsRouter(
     async (req, res) => {
       try {
         const authContext = getAuthContext(res);
-        const access = verifyClientCaseloadAccess(db, authContext, req.params.id);
+        const access = await store.verifyClientCaseloadAccess(
+          authContext,
+          req.params.id,
+          hasOrgWideClientOverride(authContext)
+        );
 
         if (!access.ok || !access.client) {
           if (access.code === "FORBIDDEN_CASELOAD") {
@@ -554,7 +451,7 @@ export function createClientsRouter(
         const body = req.body as Record<string, unknown>;
         const phiFields = findPresentClientPhiFields(body);
 
-        if (phiFields.length > 0 && !isPhiEnabled(db, authContext.organizationId)) {
+        if (phiFields.length > 0 && !(await isPhiEnabledAsync(store, authContext.organizationId))) {
           await recordAudit(req, {
             action: "PHI_WRITE_BLOCKED",
             resourceType: "client",
@@ -583,31 +480,25 @@ export function createClientsRouter(
           "status",
         ] as const;
 
-        const updates: string[] = [];
-        const params: unknown[] = [];
+        const patch: UpdateClientFields = {};
         const updatedFields: string[] = [];
 
         for (const col of plainColumns) {
           if (body[col] !== undefined) {
-            updates.push(`${col} = ?`);
-            params.push(body[col] === "" ? null : body[col]);
+            (patch as Record<string, unknown>)[col] = body[col] === "" ? null : body[col];
             updatedFields.push(col);
           }
         }
 
         for (const col of SENSITIVE_CLIENT_PHI_FIELDS) {
           if (body[col] !== undefined) {
-            updates.push(`${col} = ?`);
-            params.push(encryptNullable(body[col] as string | null));
+            (patch as Record<string, unknown>)[col] = encryptNullable(body[col] as string | null);
             updatedFields.push(col);
           }
         }
 
-        if (updates.length > 0) {
-          params.push(req.params.id, authContext.organizationId);
-          db.prepare(
-            `UPDATE Clients SET ${updates.join(", ")} WHERE id = ? AND organization_id = ?`
-          ).run(...params);
+        if (updatedFields.length > 0) {
+          await store.updateClient(authContext.organizationId, req.params.id, patch);
         }
 
         await recordAudit(req, {
@@ -640,7 +531,11 @@ export function createClientsRouter(
     async (req, res) => {
       try {
         const authContext = getAuthContext(res);
-        const access = verifyClientCaseloadAccess(db, authContext, req.params.id);
+        const access = await store.verifyClientCaseloadAccess(
+          authContext,
+          req.params.id,
+          hasOrgWideClientOverride(authContext)
+        );
 
         if (!access.ok || !access.client) {
           if (access.code === "FORBIDDEN_CASELOAD") {
@@ -664,18 +559,19 @@ export function createClientsRouter(
           replace_primary: boolean;
         };
 
-        const targetStaff = db
-          .prepare("SELECT id FROM Users WHERE id = ? AND organization_id = ?")
-          .get(staff_user_id, authContext.organizationId) as { id: string } | undefined;
+        const targetStaff = await store.getOrganizationUserById(
+          authContext.organizationId,
+          staff_user_id
+        );
 
-        if (!targetStaff) {
+        if (!targetStaff.exists || !targetStaff.inOrganization) {
           return res.status(404).json({
             error: "Target staff user not found in this organization.",
             code: "STAFF_NOT_FOUND",
           });
         }
 
-        const assignmentId = assignClientToCaseload(db, {
+        const assignmentId = await store.assignClientToCaseload({
           organizationId: authContext.organizationId,
           clientId: req.params.id,
           staffUserId: staff_user_id,
@@ -725,7 +621,11 @@ export function createClientsRouter(
         };
         const client_id = req.params.id;
 
-        const access = verifyClientCaseloadAccess(db, authContext, client_id);
+        const access = await store.verifyClientCaseloadAccess(
+          authContext,
+          client_id,
+          hasOrgWideClientOverride(authContext)
+        );
         if (!access.ok || !access.client) {
           if (access.code === "FORBIDDEN_CASELOAD") {
             await recordAudit(req, {
@@ -741,56 +641,13 @@ export function createClientsRouter(
           });
         }
 
-        if (location_id) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, location_id);
-          if (!facilityCheck.ok) {
-            return res.status(facilityCheck.status ?? 403).json({
-              error: facilityCheck.error,
-              code: facilityCheck.code,
-            });
-          }
-        }
-
-        if (room_id) {
-          const room = db
-            .prepare("SELECT id, organization_id, location_id FROM Rooms WHERE id = ?")
-            .get(room_id) as
-            | { id: string; organization_id: string; location_id: string }
-            | undefined;
-          if (!room) {
-            return res.status(404).json({ error: "Room not found", code: "NOT_FOUND" });
-          }
-          if (room.organization_id !== authContext.organizationId) {
-            return res.status(403).json({
-              error: "Access denied: room belongs to a different organization.",
-              code: "FORBIDDEN_TENANT",
-            });
-          }
-          if (location_id && room.location_id !== location_id) {
-            return res.status(400).json({
-              error: "Room does not belong to the specified facility.",
-              code: "VALIDATION_ERROR",
-            });
-          }
-        }
-
-        const id = crypto.randomUUID();
-
-        db.prepare(
-          "UPDATE Client_Roster SET check_out_date = CURRENT_TIMESTAMP WHERE client_id = ? AND organization_id = ? AND check_out_date IS NULL"
-        ).run(client_id, authContext.organizationId);
-
-        if (location_id && room_id) {
-          db.prepare(
-            "INSERT INTO Client_Roster (id, organization_id, client_id, location_id, room_id) VALUES (?, ?, ?, ?, ?)"
-          ).run(id, authContext.organizationId, client_id, location_id, room_id);
-          db.prepare(
-            "UPDATE Rooms SET status = 'Occupied' WHERE id = ? AND organization_id = ?"
-          ).run(room_id, authContext.organizationId);
-          db.prepare(
-            "UPDATE Clients SET primary_facility_id = ? WHERE id = ? AND organization_id = ?"
-          ).run(location_id, client_id, authContext.organizationId);
-        }
+        await store.assignClientRoom({
+          authContext,
+          organizationId: authContext.organizationId,
+          clientId: client_id,
+          locationId: location_id ?? null,
+          roomId: room_id ?? null,
+        });
 
         await recordAudit(req, {
           action: "PHI_WRITE",
@@ -820,7 +677,11 @@ export function createClientsRouter(
     async (req, res) => {
       try {
         const authContext = getAuthContext(res);
-        const access = verifyClientCaseloadAccess(db, authContext, req.params.id);
+        const access = await store.verifyClientCaseloadAccess(
+          authContext,
+          req.params.id,
+          hasOrgWideClientOverride(authContext)
+        );
 
         if (!access.ok || !access.client) {
           if (access.code === "FORBIDDEN_CASELOAD") {
@@ -837,19 +698,7 @@ export function createClientsRouter(
           });
         }
 
-        const rawNotes = db
-          .prepare(
-            `
-            SELECT cn.*, u.firstName, u.lastName
-            FROM Case_Notes cn
-            LEFT JOIN Users u ON cn.author_id = u.id
-            WHERE cn.client_id = ? AND cn.organization_id = ?
-            ORDER BY cn.created_at DESC
-          `
-          )
-          .all(req.params.id, authContext.organizationId) as Array<
-          Record<string, unknown> & { note?: string }
-        >;
+        const rawNotes = await store.listClientNotes(authContext.organizationId, req.params.id);
 
         const notes = rawNotes.map((row) => ({
           ...row,
@@ -891,7 +740,11 @@ export function createClientsRouter(
         };
         const client_id = req.params.id;
 
-        const access = verifyClientCaseloadAccess(db, authContext, client_id);
+        const access = await store.verifyClientCaseloadAccess(
+          authContext,
+          client_id,
+          hasOrgWideClientOverride(authContext)
+        );
         if (!access.ok || !access.client) {
           if (access.code === "FORBIDDEN_CASELOAD") {
             await recordAudit(req, {
@@ -907,7 +760,7 @@ export function createClientsRouter(
           });
         }
 
-        if (contains_phi && !isPhiEnabled(db, authContext.organizationId)) {
+        if (contains_phi && !(await isPhiEnabledAsync(store, authContext.organizationId))) {
           await recordAudit(req, {
             action: "PHI_WRITE_BLOCKED",
             resourceType: "case_note",
@@ -923,9 +776,14 @@ export function createClientsRouter(
         const id = crypto.randomUUID();
         const encryptedNote = encryptField(note);
 
-        db.prepare(
-          "INSERT INTO Case_Notes (id, organization_id, client_id, author_id, note) VALUES (?, ?, ?, ?, ?)"
-        ).run(id, authContext.organizationId, client_id, authContext.userId, encryptedNote);
+        await store.createClientNote({
+          id,
+          organizationId: authContext.organizationId,
+          clientId: client_id,
+          facilityId: access.client.primary_facility_id ?? authContext.facilityId ?? null,
+          authorId: authContext.userId,
+          noteEncrypted: encryptedNote,
+        });
 
         await recordAudit(req, {
           action: "PHI_WRITE",

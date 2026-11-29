@@ -6,24 +6,21 @@ import type {
   ActionCommitResponse,
   ActionProposal,
   ActionProposeResponse,
-  ActivityLogItem,
   HrProposal,
   HrProposalCommitResponse,
   HrProposalResponse,
-  HrStaffAssignment,
-  HrStaffMember,
   HrStaffResponse,
   LogsResponse,
   ProposedActionTask,
   TaskPriority,
   TasksResponse,
-  WorkOrderTaskItem,
 } from "../../shared/contracts.js";
 import {
-  getAuthContext,
-  verifyFacilityAccess,
-  type AuthGuards,
-} from "../middleware/auth.js";
+  resolveOperationalStore,
+  type OperationalStore,
+} from "../db/operational-store.js";
+import { isDatabaseConnectionError } from "../db/postgres.js";
+import { getAuthContext, type AuthGuards } from "../middleware/auth.js";
 import type { RateLimiters } from "../middleware/rate-limit.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
 import { validate } from "../middleware/validate.js";
@@ -52,34 +49,23 @@ function normalizePriority(value: unknown): TaskPriority {
 
 function resolveAuditService(
   req: Request,
-  db: Database.Database,
+  store: OperationalStore,
   injected?: AuditService
 ): AuditService {
   if (injected) return injected;
   const fromApp = req.app?.locals?.auditService as AuditService | undefined;
   if (fromApp) return fromApp;
-  return createAuditService({ sqliteDb: db });
-}
-
-interface RawHrStaffRow {
-  id: string;
-  organization_id: string;
-  email: string;
-  firstName: string | null;
-  lastName: string | null;
-  status: string;
-  role_id: string | null;
-  role_name: string | null;
-  location_id: string | null;
-  location_name: string | null;
+  if (store.sqliteDb) return createAuditService({ sqliteDb: store.sqliteDb });
+  throw new Error("AuditService is required when running operations router on PostgreSQL.");
 }
 
 export function createOperationsRouter(
-  db: Database.Database,
+  storeOrDb: OperationalStore | Database.Database,
   guards: AuthGuards,
   rateLimiters: RateLimiters,
   injectedAuditService?: AuditService
 ): Router {
+  const store = resolveOperationalStore(storeOrDb);
   const router = Router();
 
   /**
@@ -98,7 +84,7 @@ export function createOperationsRouter(
 
       const targetSiteId = site_id || authContext.facilityId || null;
       if (targetSiteId) {
-        const facilityCheck = verifyFacilityAccess(db, authContext, targetSiteId);
+        const facilityCheck = await store.verifyFacilityAccess(authContext, targetSiteId);
         if (!facilityCheck.ok) {
           return res.status(facilityCheck.status ?? 403).json({
             error: facilityCheck.error,
@@ -182,8 +168,14 @@ Return a JSON object with:
       const tasks: ProposedActionTask[] = Array.isArray(parsed.tasks)
         ? parsed.tasks
             .filter(
-              (t): t is { description: string; assigned_to_role?: string; priority?: string; category?: string } =>
-                Boolean(t && typeof t.description === "string" && t.description.trim().length > 0)
+              (
+                t
+              ): t is {
+                description: string;
+                assigned_to_role?: string;
+                priority?: string;
+                category?: string;
+              } => Boolean(t && typeof t.description === "string" && t.description.trim().length > 0)
             )
             .map((t) => ({
               description: t.description.trim(),
@@ -216,6 +208,12 @@ Return a JSON object with:
       };
       return res.json(payload);
     } catch (error) {
+      if (isDatabaseConnectionError(error)) {
+        return res.status(503).json({
+          error: "Database is temporarily unavailable. Please try again shortly.",
+          code: "DATABASE_UNREACHABLE",
+        });
+      }
       console.error("Action propose API error:", error);
       return res.status(503).json({
         error: "AI service failed to draft proposal. You can continue with manual entry.",
@@ -266,7 +264,7 @@ Return a JSON object with:
 
         const targetSiteId = site_id || authContext.facilityId || null;
         if (targetSiteId) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, targetSiteId);
+          const facilityCheck = await store.verifyFacilityAccess(authContext, targetSiteId);
           if (!facilityCheck.ok) {
             return res.status(facilityCheck.status ?? 403).json({
               error: facilityCheck.error,
@@ -275,70 +273,26 @@ Return a JSON object with:
           }
         }
 
-        const committed = db.transaction(() => {
-          const logId = crypto.randomUUID();
-          db.prepare(
-            `
-            INSERT INTO Logs (
-              id, organization_id, user_id, site_id, raw_content, ai_summary, tags, needs_sync
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          `
-          ).run(
-            logId,
-            authContext.organizationId,
-            authContext.userId,
-            targetSiteId,
-            raw_content,
-            summary,
-            JSON.stringify(tags ?? []),
-            0
-          );
-
-          const createdTaskIds: string[] = [];
-          const insertTask = db.prepare(
-            `
-            INSERT INTO Tasks_WorkOrders (
-              id, organization_id, created_by, site_id, assigned_to_role, category, priority, title, description, status, linked_log_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `
-          );
-
-          for (const task of tasks ?? []) {
-            const taskId = crypto.randomUUID();
-            insertTask.run(
-              taskId,
-              authContext.organizationId,
-              authContext.userId,
-              targetSiteId,
-              task.assigned_to_role || "Facilities",
-              task.category ?? null,
-              normalizePriority(task.priority),
-              task.title ?? null,
-              task.description,
-              "Open",
-              logId
-            );
-            createdTaskIds.push(taskId);
-          }
-
-          const logRow = db
-            .prepare("SELECT * FROM Logs WHERE id = ? AND organization_id = ?")
-            .get(logId, authContext.organizationId) as ActivityLogItem;
-
-          const taskRows =
-            createdTaskIds.length > 0
-              ? (db
-                  .prepare(
-                    "SELECT * FROM Tasks_WorkOrders WHERE linked_log_id = ? AND organization_id = ? ORDER BY rowid ASC"
-                  )
-                  .all(logId, authContext.organizationId) as WorkOrderTaskItem[])
-              : [];
-
-          return { logId, logRow, taskRows, createdTaskIds };
-        })();
+        const committed = await store.commitActionPlan({
+          organizationId: authContext.organizationId,
+          userId: authContext.userId,
+          siteId: targetSiteId,
+          rawContent: raw_content,
+          summary,
+          tags: tags ?? [],
+          tasks: (tasks ?? []).map((task) => ({
+            id: crypto.randomUUID(),
+            title: task.title ?? null,
+            description: task.description,
+            assigned_to: null,
+            assigned_to_role: task.assigned_to_role || "Facilities",
+            category: task.category ?? null,
+            priority: normalizePriority(task.priority),
+          })),
+        });
 
         const auditCtx = extractRequestAuditContext(req);
-        const auditService = resolveAuditService(req, db, injectedAuditService);
+        const auditService = resolveAuditService(req, store, injectedAuditService);
         await auditService.record({
           actorId: authContext.userId,
           organizationId: authContext.organizationId,
@@ -351,20 +305,26 @@ Return a JSON object with:
           metadata: {
             source,
             proposal_id: proposal_id ?? null,
-            task_count: committed.taskRows.length,
-            task_ids: committed.createdTaskIds,
+            task_count: committed.tasks.length,
+            task_ids: committed.taskIds,
           },
         });
 
         const payload: ActionCommitResponse = {
           success: true,
           log_id: committed.logId,
-          log: committed.logRow,
-          tasks: committed.taskRows,
-          task_count: committed.taskRows.length,
+          log: committed.log,
+          tasks: committed.tasks,
+          task_count: committed.tasks.length,
         };
         return res.status(201).json(payload);
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("POST /api/action/commit error:", error);
         return res.status(500).json({
           error: "Failed to save operational action",
@@ -384,7 +344,7 @@ Return a JSON object with:
     guards.requireTenant,
     guards.requireCapability("users:read"),
     validate({ query: hrStaffQuerySchema }),
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const authContext = getAuthContext(res);
         const query = (res.locals.validatedQuery ?? {}) as {
@@ -394,7 +354,7 @@ Return a JSON object with:
         };
 
         if (query.location_id) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, query.location_id);
+          const facilityCheck = await store.verifyFacilityAccess(authContext, query.location_id);
           if (!facilityCheck.ok) {
             return res.status(facilityCheck.status ?? 403).json({
               error: facilityCheck.error,
@@ -403,120 +363,13 @@ Return a JSON object with:
           }
         }
 
-        const rows = db
-          .prepare(
-            `
-            SELECT
-              u.id,
-              u.organization_id,
-              u.email,
-              u.firstName,
-              u.lastName,
-              u.status,
-              ua.role_id,
-              r.name as role_name,
-              ua.location_id,
-              l.name as location_name
-            FROM Users u
-            LEFT JOIN User_Access ua
-              ON u.id = ua.user_id AND ua.organization_id = ?
-            LEFT JOIN Roles r
-              ON ua.role_id = r.id
-            LEFT JOIN Locations l
-              ON ua.location_id = l.id AND l.organization_id = ?
-            WHERE u.organization_id = ?
-            ORDER BY COALESCE(u.lastName, u.email) ASC, COALESCE(u.firstName, '') ASC
-          `
-          )
-          .all(
-            authContext.organizationId,
-            authContext.organizationId,
-            authContext.organizationId
-          ) as RawHrStaffRow[];
-
-        const staffMap = new Map<string, HrStaffMember>();
-        for (const row of rows) {
-          let member = staffMap.get(row.id);
-          if (!member) {
-            member = {
-              id: row.id,
-              organization_id: row.organization_id,
-              email: row.email,
-              firstName: row.firstName ?? null,
-              lastName: row.lastName ?? null,
-              status: row.status || "Pending",
-              role_id: null,
-              role_name: null,
-              location_id: null,
-              location_name: null,
-              assignments: [],
-            };
-            staffMap.set(row.id, member);
-          }
-
-          if (row.role_id && row.location_id) {
-            const exists = member.assignments.some(
-              (a) => a.role_id === row.role_id && a.location_id === row.location_id
-            );
-            if (!exists) {
-              const assignment: HrStaffAssignment = {
-                role_id: row.role_id,
-                role_name: row.role_name ?? row.role_id,
-                location_id: row.location_id,
-                location_name: row.location_name ?? row.location_id,
-              };
-              member.assignments.push(assignment);
-            }
-          }
-        }
-
-        let users = Array.from(staffMap.values()).map((member) => {
-          const primary = member.assignments[0] ?? null;
-          return {
-            ...member,
-            role_id: primary?.role_id ?? null,
-            role_name: primary?.role_name ?? null,
-            location_id: primary?.location_id ?? null,
-            location_name: primary?.location_name ?? null,
-          };
+        const users = await store.listHrStaff(authContext.organizationId, {
+          status: query.status,
+          locationId: query.location_id,
+          search: query.search,
+          isOrgWide: authContext.isOrgWide,
+          facilityIds: authContext.facilityIds,
         });
-
-        if (!authContext.isOrgWide) {
-          const allowedFacilities = new Set(authContext.facilityIds);
-          users = users.filter(
-            (u) =>
-              u.assignments.length === 0 ||
-              u.assignments.some((a) => allowedFacilities.has(a.location_id))
-          );
-        }
-
-        if (query.location_id) {
-          users = users.filter((u) =>
-            u.assignments.some((a) => a.location_id === query.location_id)
-          );
-        }
-
-        if (query.status) {
-          users = users.filter((u) => u.status === query.status);
-        }
-
-        if (query.search && query.search.trim().length > 0) {
-          const needle = query.search.trim().toLowerCase();
-          users = users.filter((u) => {
-            const haystack = [
-              u.firstName,
-              u.lastName,
-              u.email,
-              u.role_name,
-              u.location_name,
-              ...u.assignments.map((a) => `${a.role_name} ${a.location_name}`),
-            ]
-              .filter(Boolean)
-              .join(" ")
-              .toLowerCase();
-            return haystack.includes(needle);
-          });
-        }
 
         const payload: HrStaffResponse = {
           users,
@@ -528,10 +381,18 @@ Return a JSON object with:
           },
           organization_id: authContext.organizationId,
         };
-        res.json(payload);
+        return res.json(payload);
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("GET /api/hr/staff error:", error);
-        res.status(500).json({ error: "Failed to fetch HR staff directory", code: "HR_STAFF_ERROR" });
+        return res
+          .status(500)
+          .json({ error: "Failed to fetch HR staff directory", code: "HR_STAFF_ERROR" });
       }
     }
   );
@@ -554,7 +415,7 @@ Return a JSON object with:
 
         const targetSiteId = site_id || authContext.facilityId || null;
         if (targetSiteId) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, targetSiteId);
+          const facilityCheck = await store.verifyFacilityAccess(authContext, targetSiteId);
           if (!facilityCheck.ok) {
             return res.status(facilityCheck.status ?? 403).json({
               error: facilityCheck.error,
@@ -570,35 +431,28 @@ Return a JSON object with:
             : null;
 
         if (normalizedStaffId) {
-          const staffRow = db
-            .prepare(
-              "SELECT id, organization_id, firstName, lastName, email FROM Users WHERE id = ?"
-            )
-            .get(normalizedStaffId) as
-            | {
-                id: string;
-                organization_id: string;
-                firstName: string | null;
-                lastName: string | null;
-                email: string;
-              }
-            | undefined;
+          const staffLookup = await store.getOrganizationUserById(
+            authContext.organizationId,
+            normalizedStaffId
+          );
 
-          if (!staffRow) {
+          if (!staffLookup.exists) {
             return res.status(404).json({
               error: "Selected staff member was not found.",
               code: "NOT_FOUND",
             });
           }
-          if (staffRow.organization_id !== authContext.organizationId) {
+          if (!staffLookup.inOrganization || !staffLookup.user) {
             return res.status(403).json({
               error: "Access denied: staff member belongs to a different organization.",
               code: "FORBIDDEN_TENANT",
             });
           }
           staffMemberName =
-            [staffRow.firstName, staffRow.lastName].filter(Boolean).join(" ").trim() ||
-            staffRow.email;
+            [staffLookup.user.firstName, staffLookup.user.lastName]
+              .filter(Boolean)
+              .join(" ")
+              .trim() || staffLookup.user.email;
         }
 
         const ai = getAiClient();
@@ -661,8 +515,14 @@ Return JSON with:
         const tasks: ProposedActionTask[] = Array.isArray(parsed.tasks)
           ? parsed.tasks
               .filter(
-                (t): t is { title?: string; description: string; assigned_to_role?: string; priority?: string } =>
-                  Boolean(t && typeof t.description === "string" && t.description.trim().length > 0)
+                (
+                  t
+                ): t is {
+                  title?: string;
+                  description: string;
+                  assigned_to_role?: string;
+                  priority?: string;
+                } => Boolean(t && typeof t.description === "string" && t.description.trim().length > 0)
               )
               .map((t) => ({
                 title: t.title?.trim() || undefined,
@@ -691,6 +551,12 @@ Return JSON with:
         };
         return res.json(payload);
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("POST /api/hr/proposals error:", error);
         return res.status(503).json({
           error: "AI service failed to draft HR proposal. You can continue with manual entry.",
@@ -723,7 +589,7 @@ Return JSON with:
 
         const targetSiteId = site_id || authContext.facilityId || null;
         if (targetSiteId) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, targetSiteId);
+          const facilityCheck = await store.verifyFacilityAccess(authContext, targetSiteId);
           if (!facilityCheck.ok) {
             return res.status(facilityCheck.status ?? 403).json({
               error: facilityCheck.error,
@@ -737,16 +603,17 @@ Return JSON with:
             ? staff_user_id.trim()
             : null;
         if (normalizedStaffId) {
-          const staffRow = db
-            .prepare("SELECT id, organization_id FROM Users WHERE id = ?")
-            .get(normalizedStaffId) as { id: string; organization_id: string } | undefined;
-          if (!staffRow) {
+          const staffLookup = await store.getOrganizationUserById(
+            authContext.organizationId,
+            normalizedStaffId
+          );
+          if (!staffLookup.exists) {
             return res.status(404).json({
               error: "Selected staff member was not found.",
               code: "NOT_FOUND",
             });
           }
-          if (staffRow.organization_id !== authContext.organizationId) {
+          if (!staffLookup.inOrganization) {
             return res.status(403).json({
               error: "Access denied: staff member belongs to a different organization.",
               code: "FORBIDDEN_TENANT",
@@ -754,71 +621,26 @@ Return JSON with:
           }
         }
 
-        const committed = db.transaction(() => {
-          const logId = crypto.randomUUID();
-          db.prepare(
-            `
-            INSERT INTO Logs (
-              id, organization_id, user_id, site_id, raw_content, ai_summary, tags, needs_sync
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          `
-          ).run(
-            logId,
-            authContext.organizationId,
-            authContext.userId,
-            targetSiteId,
-            raw_content,
-            summary,
-            JSON.stringify(["HR"]),
-            0
-          );
-
-          const createdTaskIds: string[] = [];
-          const insertTask = db.prepare(
-            `
-            INSERT INTO Tasks_WorkOrders (
-              id, organization_id, created_by, assigned_to, assigned_to_role, site_id, category, priority, title, description, status, linked_log_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `
-          );
-
-          for (const task of tasks ?? []) {
-            const taskId = crypto.randomUUID();
-            insertTask.run(
-              taskId,
-              authContext.organizationId,
-              authContext.userId,
-              normalizedStaffId,
-              task.assigned_to_role || "HR",
-              targetSiteId,
-              task.category || "HR",
-              normalizePriority(task.priority),
-              task.title ?? null,
-              task.description,
-              "Open",
-              logId
-            );
-            createdTaskIds.push(taskId);
-          }
-
-          const logRow = db
-            .prepare("SELECT * FROM Logs WHERE id = ? AND organization_id = ?")
-            .get(logId, authContext.organizationId) as ActivityLogItem;
-
-          const taskRows =
-            createdTaskIds.length > 0
-              ? (db
-                  .prepare(
-                    "SELECT * FROM Tasks_WorkOrders WHERE linked_log_id = ? AND organization_id = ? ORDER BY rowid ASC"
-                  )
-                  .all(logId, authContext.organizationId) as WorkOrderTaskItem[])
-              : [];
-
-          return { logId, logRow, taskRows, createdTaskIds };
-        })();
+        const committed = await store.commitActionPlan({
+          organizationId: authContext.organizationId,
+          userId: authContext.userId,
+          siteId: targetSiteId,
+          rawContent: raw_content,
+          summary,
+          tags: ["HR"],
+          tasks: (tasks ?? []).map((task) => ({
+            id: crypto.randomUUID(),
+            title: task.title ?? null,
+            description: task.description,
+            assigned_to: normalizedStaffId,
+            assigned_to_role: task.assigned_to_role || "HR",
+            category: task.category || "HR",
+            priority: normalizePriority(task.priority),
+          })),
+        });
 
         const auditCtx = extractRequestAuditContext(req);
-        const auditService = resolveAuditService(req, db, injectedAuditService);
+        const auditService = resolveAuditService(req, store, injectedAuditService);
         await auditService.record({
           actorId: authContext.userId,
           organizationId: authContext.organizationId,
@@ -832,20 +654,26 @@ Return JSON with:
             source,
             proposal_id: proposal_id ?? null,
             staff_user_id: normalizedStaffId,
-            task_count: committed.taskRows.length,
-            task_ids: committed.createdTaskIds,
+            task_count: committed.tasks.length,
+            task_ids: committed.taskIds,
           },
         });
 
         const payload: HrProposalCommitResponse = {
           success: true,
           log_id: committed.logId,
-          log: committed.logRow,
-          tasks: committed.taskRows,
-          task_count: committed.taskRows.length,
+          log: committed.log,
+          tasks: committed.tasks,
+          task_count: committed.tasks.length,
         };
         return res.status(201).json(payload);
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("POST /api/hr/proposals/commit error:", error);
         return res.status(500).json({
           error: "Failed to commit HR action plan",
@@ -865,7 +693,7 @@ Return JSON with:
     guards.requireTenant,
     guards.requireCapability("operations:read"),
     validate({ query: logsQuerySchema }),
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const authContext = getAuthContext(res);
         const { site_id, limit } = (res.locals.validatedQuery ?? {}) as {
@@ -874,7 +702,7 @@ Return JSON with:
         };
 
         if (site_id) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, site_id);
+          const facilityCheck = await store.verifyFacilityAccess(authContext, site_id);
           if (!facilityCheck.ok) {
             return res.status(facilityCheck.status ?? 403).json({
               error: facilityCheck.error,
@@ -883,29 +711,22 @@ Return JSON with:
           }
         }
 
-        const conditions: string[] = ["organization_id = ?"];
-        const params: unknown[] = [authContext.organizationId];
-
-        if (site_id) {
-          conditions.push("site_id = ?");
-          params.push(site_id);
-        } else if (!authContext.isOrgWide) {
-          if (authContext.facilityIds.length === 0) {
-            return res.json({ logs: [] } satisfies LogsResponse);
-          }
-          const placeholders = authContext.facilityIds.map(() => "?").join(", ");
-          conditions.push(`site_id IN (${placeholders})`);
-          params.push(...authContext.facilityIds);
-        }
-
-        const query = `SELECT * FROM Logs WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC, rowid DESC LIMIT ?`;
-        params.push(limit ?? 50);
-
-        const logs = db.prepare(query).all(...params) as ActivityLogItem[];
-        res.json({ logs } satisfies LogsResponse);
+        const logs = await store.listActivityLogs(authContext.organizationId, {
+          siteId: site_id ?? null,
+          limit: limit ?? 50,
+          isOrgWide: authContext.isOrgWide,
+          facilityIds: authContext.facilityIds,
+        });
+        return res.json({ logs } satisfies LogsResponse);
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("GET /api/logs error:", error);
-        res.status(500).json({ error: "Failed to fetch logs", code: "LOGS_FETCH_ERROR" });
+        return res.status(500).json({ error: "Failed to fetch logs", code: "LOGS_FETCH_ERROR" });
       }
     }
   );
@@ -916,7 +737,7 @@ Return JSON with:
     guards.requireTenant,
     guards.requireCapability("operations:read"),
     validate({ query: tasksQuerySchema }),
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const authContext = getAuthContext(res);
         const { site_id, status, assigned_to_role, limit } =
@@ -928,7 +749,7 @@ Return JSON with:
           };
 
         if (site_id) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, site_id);
+          const facilityCheck = await store.verifyFacilityAccess(authContext, site_id);
           if (!facilityCheck.ok) {
             return res.status(facilityCheck.status ?? 403).json({
               error: facilityCheck.error,
@@ -937,37 +758,24 @@ Return JSON with:
           }
         }
 
-        const conditions: string[] = ["organization_id = ?"];
-        const params: unknown[] = [authContext.organizationId];
-
-        if (site_id) {
-          conditions.push("site_id = ?");
-          params.push(site_id);
-        } else if (!authContext.isOrgWide) {
-          if (authContext.facilityIds.length === 0) {
-            return res.json({ tasks: [] } satisfies TasksResponse);
-          }
-          const placeholders = authContext.facilityIds.map(() => "?").join(", ");
-          conditions.push(`site_id IN (${placeholders})`);
-          params.push(...authContext.facilityIds);
-        }
-        if (status) {
-          conditions.push("status = ?");
-          params.push(status);
-        }
-        if (assigned_to_role) {
-          conditions.push("assigned_to_role = ?");
-          params.push(assigned_to_role);
-        }
-
-        const query = `SELECT * FROM Tasks_WorkOrders WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC, rowid DESC LIMIT ?`;
-        params.push(limit ?? 50);
-
-        const tasks = db.prepare(query).all(...params) as WorkOrderTaskItem[];
-        res.json({ tasks } satisfies TasksResponse);
+        const tasks = await store.listTasks(authContext.organizationId, {
+          siteId: site_id ?? null,
+          status,
+          assignedToRole: assigned_to_role,
+          limit: limit ?? 50,
+          isOrgWide: authContext.isOrgWide,
+          facilityIds: authContext.facilityIds,
+        });
+        return res.json({ tasks } satisfies TasksResponse);
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("GET /api/tasks error:", error);
-        res.status(500).json({ error: "Failed to fetch tasks", code: "TASKS_FETCH_ERROR" });
+        return res.status(500).json({ error: "Failed to fetch tasks", code: "TASKS_FETCH_ERROR" });
       }
     }
   );

@@ -1,40 +1,30 @@
 import crypto from "crypto";
 import type Database from "better-sqlite3";
 import { Router, type Request, type Response } from "express";
+import {
+  OperationalStoreError,
+  resolveOperationalStore,
+  type OperationalStore,
+  type StoredHmisRow,
+} from "../db/operational-store.js";
+import { isDatabaseConnectionError } from "../db/postgres.js";
 import { getAuthContext, type AuthGuards } from "../middleware/auth.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
 import { validate } from "../middleware/validate.js";
 import { createAuditService, type AuditService } from "../services/audit.js";
-import {
-  ensureCaseloadSchema,
-  hasOrgWideClientOverride,
-  verifyClientCaseloadAccess,
-} from "../services/caseload.js";
+import { hasOrgWideClientOverride } from "../services/caseload.js";
 import {
   containsClinicalHmisPhi,
   decryptLegacyCompatible,
   encryptField,
   isEncryptedEnvelope,
-  isPhiEnabled,
+  isPhiEnabledAsync,
   PHI_DISABLED_MESSAGE,
   PhiCryptoError,
 } from "../services/crypto.js";
 import { createHmisPayloadSchema } from "../validation/clients-outreach.js";
 
-interface RawHmisRow {
-  id: string;
-  organization_id: string;
-  client_id?: string | null;
-  facility_id?: string | null;
-  client_name_hash: string | null;
-  data_json: string | null;
-  encryption_key_version?: string | null;
-  created_by: string | null;
-  created_at: string;
-  updated_at?: string;
-}
-
-function decryptHmisRow(row: RawHmisRow) {
+function decryptHmisRow(row: StoredHmisRow) {
   const { plaintext: clientName, wasLegacy: legacyName } = decryptLegacyCompatible(
     row.client_name_hash,
     { decodeLegacyBase64: true }
@@ -58,7 +48,8 @@ function decryptHmisRow(row: RawHmisRow) {
     client_name: clientName,
     data_json: parsedData,
     encrypted: isEncryptedEnvelope(row.client_name_hash) && isEncryptedEnvelope(row.data_json),
-    encryption_key_version: row.encryption_key_version ?? (legacyName || legacyData ? "legacy" : "v1"),
+    encryption_key_version:
+      row.encryption_key_version ?? (legacyName || legacyData ? "legacy" : "v1"),
     created_by: row.created_by,
     created_at: row.created_at,
     updated_at: row.updated_at ?? row.created_at,
@@ -72,6 +63,19 @@ function handleHmisError(res: Response, error: unknown, fallbackMessage: string)
       code: error.code,
     });
   }
+  if (error instanceof OperationalStoreError) {
+    return res.status(error.status).json({
+      error: error.message,
+      code: error.code,
+      ...(error.extra ?? {}),
+    });
+  }
+  if (isDatabaseConnectionError(error)) {
+    return res.status(503).json({
+      error: "Database is temporarily unavailable. Please try again shortly.",
+      code: "DATABASE_UNREACHABLE",
+    });
+  }
   console.error("[HMIS] Unexpected error:", error);
   return res.status(500).json({
     error: fallbackMessage,
@@ -80,18 +84,26 @@ function handleHmisError(res: Response, error: unknown, fallbackMessage: string)
 }
 
 export function createHmisRouter(
-  db: Database.Database,
+  storeOrDb: OperationalStore | Database.Database,
   guards: AuthGuards,
   explicitAuditService?: AuditService
 ): Router {
+  const store = resolveOperationalStore(storeOrDb);
   const router = Router();
-  ensureCaseloadSchema(db);
-  const fallbackAuditService = createAuditService({ sqliteDb: db });
+  const fallbackAuditService = store.sqliteDb
+    ? createAuditService({ sqliteDb: store.sqliteDb })
+    : null;
 
-  const resolveAuditService = (req: Request): AuditService =>
-    explicitAuditService ??
-    (req.app?.locals?.auditService as AuditService | undefined) ??
-    fallbackAuditService;
+  const resolveAuditService = (req: Request): AuditService => {
+    const svc =
+      explicitAuditService ??
+      (req.app?.locals?.auditService as AuditService | undefined) ??
+      fallbackAuditService;
+    if (!svc) {
+      throw new Error("AuditService is required when running HMIS router on PostgreSQL.");
+    }
+    return svc;
+  };
 
   const recordAudit = async (
     req: Request,
@@ -118,46 +130,6 @@ export function createHmisRouter(
     });
   };
 
-  const queryScopedHmisRows = (organizationId: string, userId: string, orgWide: boolean) => {
-    if (orgWide) {
-      return db
-        .prepare("SELECT * FROM HMIS_Records WHERE organization_id = ? ORDER BY created_at DESC")
-        .all(organizationId) as RawHmisRow[];
-    }
-
-    return db
-      .prepare(
-        `
-        SELECT h.*
-        FROM HMIS_Records h
-        WHERE h.organization_id = ?
-          AND (
-            h.created_by = ?
-            OR (
-              h.client_id IS NOT NULL
-              AND (
-                EXISTS (
-                  SELECT 1 FROM Case_Assignments ca
-                  WHERE ca.client_id = h.client_id
-                    AND ca.organization_id = h.organization_id
-                    AND ca.staff_user_id = ?
-                    AND ca.active = 1
-                )
-                OR EXISTS (
-                  SELECT 1 FROM Clients c
-                  WHERE c.id = h.client_id
-                    AND c.organization_id = h.organization_id
-                    AND c.assigned_case_manager_id = ?
-                )
-              )
-            )
-          )
-        ORDER BY h.created_at DESC
-      `
-      )
-      .all(organizationId, userId, userId, userId) as RawHmisRow[];
-  };
-
   router.get(
     "/api/hmis",
     guards.requireAuth,
@@ -167,11 +139,7 @@ export function createHmisRouter(
       try {
         const authContext = getAuthContext(res);
         const orgWide = hasOrgWideClientOverride(authContext);
-        const rawRecords = queryScopedHmisRows(
-          authContext.organizationId,
-          authContext.userId,
-          orgWide
-        );
+        const rawRecords = await store.listHmisRecords(authContext, orgWide);
         const records = rawRecords.map(decryptHmisRow);
 
         await recordAudit(req, {
@@ -203,7 +171,7 @@ export function createHmisRouter(
     async (req, res) => {
       try {
         const authContext = getAuthContext(res);
-        if (!isPhiEnabled(db, authContext.organizationId)) {
+        if (!(await isPhiEnabledAsync(store, authContext.organizationId))) {
           await recordAudit(req, {
             action: "PHI_EXPORT_BLOCKED",
             resourceType: "hmis_export",
@@ -216,11 +184,7 @@ export function createHmisRouter(
         }
 
         const orgWide = hasOrgWideClientOverride(authContext);
-        const rawRecords = queryScopedHmisRows(
-          authContext.organizationId,
-          authContext.userId,
-          orgWide
-        );
+        const rawRecords = await store.listHmisRecords(authContext, orgWide);
         const records = rawRecords.map(decryptHmisRow);
 
         await recordAudit(req, {
@@ -263,7 +227,11 @@ export function createHmisRouter(
         };
 
         if (client_id) {
-          const access = verifyClientCaseloadAccess(db, authContext, client_id);
+          const access = await store.verifyClientCaseloadAccess(
+            authContext,
+            client_id,
+            hasOrgWideClientOverride(authContext)
+          );
           if (!access.ok) {
             if (access.code === "FORBIDDEN_CASELOAD") {
               await recordAudit(req, {
@@ -281,7 +249,7 @@ export function createHmisRouter(
         }
 
         const hasClinicalPhi = Boolean(is_clinical) || containsClinicalHmisPhi(data_json);
-        if (hasClinicalPhi && !isPhiEnabled(db, authContext.organizationId)) {
+        if (hasClinicalPhi && !(await isPhiEnabledAsync(store, authContext.organizationId))) {
           await recordAudit(req, {
             action: "PHI_WRITE_BLOCKED",
             resourceType: "hmis_record",
@@ -301,22 +269,16 @@ export function createHmisRouter(
         const encryptedClientName = encryptField(client_name);
         const encryptedDataJson = encryptField(serialized);
 
-        db.prepare(
-          `
-          INSERT INTO HMIS_Records (
-            id, organization_id, client_id, facility_id,
-            client_name_hash, data_json, encryption_key_version, created_by
-          ) VALUES (?, ?, ?, ?, ?, ?, 'v1', ?)
-        `
-        ).run(
+        await store.createHmisRecord({
           id,
-          authContext.organizationId,
-          client_id ?? null,
-          facility_id ?? authContext.facilityId ?? null,
-          encryptedClientName,
-          encryptedDataJson,
-          authContext.userId
-        );
+          organizationId: authContext.organizationId,
+          clientId: client_id ?? null,
+          facilityId: facility_id ?? authContext.facilityId ?? null,
+          clientNameHash: encryptedClientName,
+          dataJson: encryptedDataJson,
+          encryptionKeyVersion: "v1",
+          createdBy: authContext.userId,
+        });
 
         await recordAudit(req, {
           action: "PHI_WRITE",

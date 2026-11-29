@@ -3,6 +3,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import helmet from "helmet";
 import path from "path";
 import { getServerConfig } from "./config/env.js";
+import { createOperationalStore, type OperationalStore } from "./db/operational-store.js";
 import {
   DatabaseUnavailableError,
   getPostgresDb,
@@ -124,6 +125,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     sqliteDb,
     postgresDb,
   });
+  const operationalStore: OperationalStore = createOperationalStore({
+    sqliteDb,
+    postgresDb,
+  });
 
   const app = express();
   app.set("trust proxy", 1);
@@ -131,6 +136,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.locals.db = sqliteDb;
   app.locals.postgresDb = postgresDb;
   app.locals.tenantStore = tenantStore;
+  app.locals.operationalStore = operationalStore;
   app.locals.storageBackend = tenantStore.backend;
   app.locals.auditService = auditService;
 
@@ -191,6 +197,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   registerRoutes(app, {
     tenantStore,
+    operationalStore,
     db: sqliteDb,
     auditService,
     guards,

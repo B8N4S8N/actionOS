@@ -2,8 +2,13 @@ import crypto from "crypto";
 import type Database from "better-sqlite3";
 import { Router, type Request, type Response } from "express";
 import {
+  resolveOperationalStore,
+  type OperationalStore,
+  type StoredSosIncidentRow,
+} from "../db/operational-store.js";
+import { isDatabaseConnectionError } from "../db/postgres.js";
+import {
   getAuthContext,
-  verifyFacilityAccess,
   type AuthenticatedContext,
   type AuthGuards,
 } from "../middleware/auth.js";
@@ -76,42 +81,6 @@ export interface SosIncidentRecord {
   delivery_status: AlertDeliveryStatus;
   delivery_receipts: DeliveryReceipt[];
   delivery_summary: DeliverySummary;
-  delivery_warning: string | null;
-}
-
-interface RawIncidentRow {
-  id: string;
-  organization_id: string;
-  facility_id: string | null;
-  site_id: string | null;
-  facility_name: string | null;
-  reported_by: string | null;
-  triggered_by: string;
-  reported_first_name: string | null;
-  reported_last_name: string | null;
-  reported_email: string | null;
-  severity: string | null;
-  location_note: string | null;
-  location_description: string | null;
-  description: string | null;
-  status: string | null;
-  lifecycle_status: string | null;
-  triggered_at: string | null;
-  acknowledged_by: string | null;
-  acknowledged_first_name: string | null;
-  acknowledged_last_name: string | null;
-  acknowledged_email: string | null;
-  acknowledged_at: string | null;
-  acknowledgment_note: string | null;
-  resolved_by: string | null;
-  resolved_first_name: string | null;
-  resolved_last_name: string | null;
-  resolved_email: string | null;
-  resolved_at: string | null;
-  resolution_notes: string | null;
-  response_notes: string | null;
-  delivery_status: string | null;
-  delivery_receipts_json: string | null;
   delivery_warning: string | null;
 }
 
@@ -215,7 +184,7 @@ function buildDeliverySummary(receipts: DeliveryReceipt[]): DeliverySummary {
   };
 }
 
-function serializeIncidentRow(row: RawIncidentRow): SosIncidentRecord {
+function serializeIncidentRow(row: StoredSosIncidentRow): SosIncidentRecord {
   const facilityId = row.facility_id ?? row.site_id ?? null;
   const reportedBy = row.reported_by ?? row.triggered_by;
   const locationNote =
@@ -273,54 +242,6 @@ function serializeIncidentRow(row: RawIncidentRow): SosIncidentRecord {
   };
 }
 
-const INCIDENT_SELECT_SQL = `
-  SELECT
-    i.id,
-    i.organization_id,
-    i.facility_id,
-    i.site_id,
-    loc.name AS facility_name,
-    i.reported_by,
-    i.triggered_by,
-    rep.firstName AS reported_first_name,
-    rep.lastName AS reported_last_name,
-    rep.email AS reported_email,
-    i.severity,
-    i.location_note,
-    i.location_description,
-    i.description,
-    i.status,
-    i.lifecycle_status,
-    i.triggered_at,
-    i.acknowledged_by,
-    ack.firstName AS acknowledged_first_name,
-    ack.lastName AS acknowledged_last_name,
-    ack.email AS acknowledged_email,
-    i.acknowledged_at,
-    i.acknowledgment_note,
-    i.resolved_by,
-    resv.firstName AS resolved_first_name,
-    resv.lastName AS resolved_last_name,
-    resv.email AS resolved_email,
-    i.resolved_at,
-    i.resolution_notes,
-    i.response_notes,
-    i.delivery_status,
-    i.delivery_receipts_json,
-    i.delivery_warning
-  FROM Incidents_SOS i
-  LEFT JOIN Locations loc ON loc.id = COALESCE(i.facility_id, i.site_id)
-  LEFT JOIN Users rep ON rep.id = COALESCE(i.reported_by, i.triggered_by)
-  LEFT JOIN Users ack ON ack.id = i.acknowledged_by
-  LEFT JOIN Users resv ON resv.id = i.resolved_by
-`;
-
-function getIncidentById(db: Database.Database, id: string): RawIncidentRow | undefined {
-  return db
-    .prepare(`${INCIDENT_SELECT_SQL} WHERE i.id = ?`)
-    .get(id) as RawIncidentRow | undefined;
-}
-
 function buildHonestTriggerMessage(deliveryStatus: AlertDeliveryStatus): string {
   switch (deliveryStatus) {
     case "delivered":
@@ -335,11 +256,11 @@ function buildHonestTriggerMessage(deliveryStatus: AlertDeliveryStatus): string 
   }
 }
 
-function verifyIncidentAccess(
-  db: Database.Database,
+async function verifyIncidentAccess(
+  store: OperationalStore,
   authContext: AuthenticatedContext,
-  row: RawIncidentRow
-): { status: number; code: string; error: string } | null {
+  row: StoredSosIncidentRow
+): Promise<{ status: number; code: string; error: string } | null> {
   if (row.organization_id !== authContext.organizationId) {
     return {
       status: 403,
@@ -350,7 +271,7 @@ function verifyIncidentAccess(
 
   const incidentFacilityId = row.facility_id ?? row.site_id;
   if (incidentFacilityId && !authContext.isOrgWide) {
-    const facilityCheck = verifyFacilityAccess(db, authContext, incidentFacilityId);
+    const facilityCheck = await store.verifyFacilityAccess(authContext, incidentFacilityId);
     if (!facilityCheck.ok) {
       return {
         status: facilityCheck.status,
@@ -364,20 +285,27 @@ function verifyIncidentAccess(
 }
 
 export function createIncidentsRouter(
-  db: Database.Database,
+  storeOrDb: OperationalStore | Database.Database,
   guards: AuthGuards,
   options: IncidentsRouterOptions = {}
 ): Router {
-  ensureSosColumns(db);
-
+  const store = resolveOperationalStore(storeOrDb);
   const router = Router();
-  const fallbackAuditService = createAuditService({ sqliteDb: db });
+  const fallbackAuditService = store.sqliteDb
+    ? createAuditService({ sqliteDb: store.sqliteDb })
+    : null;
   const defaultAlertDispatcher = createAlertDispatcher();
 
-  const resolveAuditService = (req: Request): AuditService =>
-    options.auditService ??
-    (req.app?.locals?.auditService as AuditService | undefined) ??
-    fallbackAuditService;
+  const resolveAuditService = (req: Request): AuditService => {
+    const svc =
+      options.auditService ??
+      (req.app?.locals?.auditService as AuditService | undefined) ??
+      fallbackAuditService;
+    if (!svc) {
+      throw new Error("AuditService is required when running incidents router on PostgreSQL.");
+    }
+    return svc;
+  };
 
   const resolveAlertDispatcher = (req: Request): AlertDispatcher =>
     options.alertDispatcher ??
@@ -393,7 +321,7 @@ export function createIncidentsRouter(
       let facilityName: string | null = null;
 
       if (targetFacilityId) {
-        const facilityCheck = verifyFacilityAccess(db, authContext, targetFacilityId);
+        const facilityCheck = await store.verifyFacilityAccess(authContext, targetFacilityId);
         if (!facilityCheck.ok) {
           return res.status(facilityCheck.status).json({
             error: facilityCheck.error,
@@ -401,10 +329,7 @@ export function createIncidentsRouter(
           });
         }
 
-        const locationRow = db
-          .prepare("SELECT name FROM Locations WHERE id = ? AND organization_id = ?")
-          .get(targetFacilityId, authContext.organizationId) as { name?: string } | undefined;
-        facilityName = locationRow?.name ?? null;
+        facilityName = await store.getFacilityName(authContext.organizationId, targetFacilityId);
       }
 
       const id = crypto.randomUUID();
@@ -422,32 +347,16 @@ export function createIncidentsRouter(
       );
 
       // Persist the incident BEFORE attempting external dispatch so nothing is lost on transport errors.
-      db.prepare(
-        `INSERT INTO Incidents_SOS (
-          id, organization_id, facility_id, site_id,
-          reported_by, triggered_by, severity,
-          location_note, location_description, description,
-          status, lifecycle_status, triggered_at,
-          delivery_status, delivery_receipts_json, delivery_warning
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
+      await store.createSosAlert({
         id,
-        authContext.organizationId,
-        targetFacilityId,
-        targetFacilityId,
-        authContext.userId,
-        authContext.userId,
+        organizationId: authContext.organizationId,
+        facilityId: targetFacilityId,
+        triggeredBy: authContext.userId,
         severity,
         locationNote,
-        locationNote,
         description,
-        "ACTIVE",
-        "ACTIVE",
         triggeredAt,
-        "unconfigured",
-        "[]",
-        null
-      );
+      });
 
       const alertDispatcher = resolveAlertDispatcher(req);
       const dispatchResult = await alertDispatcher.dispatch({
@@ -463,17 +372,13 @@ export function createIncidentsRouter(
         triggeredAt,
       });
 
-      db.prepare(
-        `UPDATE Incidents_SOS
-         SET delivery_status = ?, delivery_receipts_json = ?, delivery_warning = ?
-         WHERE id = ? AND organization_id = ?`
-      ).run(
-        dispatchResult.delivery_status,
-        JSON.stringify(dispatchResult.delivery_receipts),
-        dispatchResult.warning,
-        id,
-        authContext.organizationId
-      );
+      const savedRow = await store.updateSosDeliveryResult({
+        organizationId: authContext.organizationId,
+        alertId: id,
+        deliveryStatus: dispatchResult.delivery_status,
+        deliveryReceiptsJson: JSON.stringify(dispatchResult.delivery_receipts),
+        deliveryWarning: dispatchResult.warning,
+      });
 
       const reqAudit = extractRequestAuditContext(req);
       const auditService = resolveAuditService(req);
@@ -493,11 +398,11 @@ export function createIncidentsRouter(
           delivery_status: dispatchResult.delivery_status,
           receipt_count: dispatchResult.delivery_receipts.length,
           sent_count: dispatchResult.delivery_receipts.filter((r) => r.status === "sent").length,
-          failed_count: dispatchResult.delivery_receipts.filter((r) => r.status === "failed").length,
+          failed_count: dispatchResult.delivery_receipts.filter((r) => r.status === "failed")
+            .length,
         },
       });
 
-      const savedRow = getIncidentById(db, id);
       const incident = savedRow
         ? serializeIncidentRow(savedRow)
         : {
@@ -548,6 +453,12 @@ export function createIncidentsRouter(
         incident,
       });
     } catch (error) {
+      if (isDatabaseConnectionError(error)) {
+        return res.status(503).json({
+          error: "Database is temporarily unavailable. Please try again shortly.",
+          code: "DATABASE_UNREACHABLE",
+        });
+      }
       console.error("SOS endpoint error:", error);
       return res.status(500).json({
         error: "Failed to trigger SOS alert. Call 911 immediately for life-threatening emergencies.",
@@ -556,14 +467,14 @@ export function createIncidentsRouter(
     }
   };
 
-  const handleListSos = (_req: Request, res: Response) => {
+  const handleListSos = async (_req: Request, res: Response) => {
     try {
       const authContext = getAuthContext(res);
       const query = (res.locals.validatedQuery ?? {}) as ListSosQuery;
       const targetFacilityId = query.facility_id || query.site_id;
 
       if (targetFacilityId) {
-        const facilityCheck = verifyFacilityAccess(db, authContext, targetFacilityId);
+        const facilityCheck = await store.verifyFacilityAccess(authContext, targetFacilityId);
         if (!facilityCheck.ok) {
           return res.status(facilityCheck.status).json({
             error: facilityCheck.error,
@@ -572,38 +483,23 @@ export function createIncidentsRouter(
         }
       }
 
-      const conditions: string[] = ["i.organization_id = ?"];
-      const params: unknown[] = [authContext.organizationId];
-
-      if (targetFacilityId) {
-        conditions.push("COALESCE(i.facility_id, i.site_id) = ?");
-        params.push(targetFacilityId);
-      } else if (!authContext.isOrgWide) {
-        if (authContext.facilityIds.length === 0) {
-          return res.json({ incidents: [] });
-        }
-        const placeholders = authContext.facilityIds.map(() => "?").join(", ");
-        conditions.push(`COALESCE(i.facility_id, i.site_id) IN (${placeholders})`);
-        params.push(...authContext.facilityIds);
-      }
-
-      if (query.status) {
-        conditions.push("UPPER(COALESCE(i.lifecycle_status, i.status)) = ?");
-        params.push(query.status);
-      }
-
-      if (query.severity) {
-        conditions.push("LOWER(i.severity) = ?");
-        params.push(query.severity);
-      }
-
-      const sql = `${INCIDENT_SELECT_SQL} WHERE ${conditions.join(" AND ")} ORDER BY i.triggered_at DESC, i.rowid DESC LIMIT ?`;
-      params.push(query.limit ?? 50);
-
-      const rows = db.prepare(sql).all(...params) as RawIncidentRow[];
+      const rows = await store.listSosAlerts(authContext.organizationId, {
+        facilityId: targetFacilityId ?? null,
+        status: query.status,
+        severity: query.severity,
+        limit: query.limit ?? 50,
+        isOrgWide: authContext.isOrgWide,
+        facilityIds: authContext.facilityIds,
+      });
       const incidents = rows.map(serializeIncidentRow);
       return res.json({ incidents });
     } catch (error) {
+      if (isDatabaseConnectionError(error)) {
+        return res.status(503).json({
+          error: "Database is temporarily unavailable. Please try again shortly.",
+          code: "DATABASE_UNREACHABLE",
+        });
+      }
       console.error("GET /api/sos error:", error);
       return res.status(500).json({
         error: "Failed to fetch SOS incidents.",
@@ -654,19 +550,25 @@ export function createIncidentsRouter(
     guards.requireTenant,
     guards.requireCapability("incidents:read"),
     validate({ params: sosIdParamSchema }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const authContext = getAuthContext(res);
         const { id } = req.params as { id: string };
-        const row = getIncidentById(db, id);
-        if (!row) {
+        const lookup = await store.getSosAlertById(authContext.organizationId, id);
+        if (!lookup.exists) {
           return res.status(404).json({
             error: "SOS incident not found.",
             code: "INCIDENT_NOT_FOUND",
           });
         }
+        if (!lookup.inOrganization || !lookup.incident) {
+          return res.status(403).json({
+            error: "Access denied for this organization's incident.",
+            code: "FORBIDDEN_TENANT",
+          });
+        }
 
-        const accessDenied = verifyIncidentAccess(db, authContext, row);
+        const accessDenied = await verifyIncidentAccess(store, authContext, lookup.incident);
         if (accessDenied) {
           return res.status(accessDenied.status).json({
             error: accessDenied.error,
@@ -674,8 +576,14 @@ export function createIncidentsRouter(
           });
         }
 
-        return res.json({ incident: serializeIncidentRow(row) });
+        return res.json({ incident: serializeIncidentRow(lookup.incident) });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("GET /api/sos/:id error:", error);
         return res.status(500).json({
           error: "Failed to fetch SOS incident.",
@@ -697,15 +605,22 @@ export function createIncidentsRouter(
         const { id } = req.params as { id: string };
         const body = (req.body ?? {}) as AcknowledgeSosBody;
 
-        const row = getIncidentById(db, id);
-        if (!row) {
+        const lookup = await store.getSosAlertById(authContext.organizationId, id);
+        if (!lookup.exists) {
           return res.status(404).json({
             error: "SOS incident not found.",
             code: "INCIDENT_NOT_FOUND",
           });
         }
+        if (!lookup.inOrganization || !lookup.incident) {
+          return res.status(403).json({
+            error: "Access denied for this organization's incident.",
+            code: "FORBIDDEN_TENANT",
+          });
+        }
 
-        const accessDenied = verifyIncidentAccess(db, authContext, row);
+        const row = lookup.incident;
+        const accessDenied = await verifyIncidentAccess(store, authContext, row);
         if (accessDenied) {
           return res.status(accessDenied.status).json({
             error: accessDenied.error,
@@ -732,21 +647,15 @@ export function createIncidentsRouter(
           body.acknowledgment_note?.trim() ||
           null;
 
-        const result = db
-          .prepare(
-            `UPDATE Incidents_SOS
-             SET status = 'ACKNOWLEDGED',
-                 lifecycle_status = 'ACKNOWLEDGED',
-                 acknowledged_by = ?,
-                 acknowledged_at = ?,
-                 acknowledgment_note = ?
-             WHERE id = ?
-               AND organization_id = ?
-               AND UPPER(COALESCE(lifecycle_status, status)) = 'ACTIVE'`
-          )
-          .run(authContext.userId, acknowledgedAt, note, id, authContext.organizationId);
+        const ackResult = await store.acknowledgeSosAlert({
+          organizationId: authContext.organizationId,
+          alertId: id,
+          actorUserId: authContext.userId,
+          acknowledgedAt,
+          note,
+        });
 
-        if (result.changes === 0) {
+        if (!ackResult.updated) {
           return res.status(409).json({
             error: "SOS incident state changed concurrently and could not be acknowledged.",
             code: "INVALID_STATE_TRANSITION",
@@ -773,8 +682,7 @@ export function createIncidentsRouter(
           },
         });
 
-        const updatedRow = getIncidentById(db, id);
-        const incident = updatedRow ? serializeIncidentRow(updatedRow) : null;
+        const incident = ackResult.incident ? serializeIncidentRow(ackResult.incident) : null;
 
         return res.json({
           success: true,
@@ -784,6 +692,12 @@ export function createIncidentsRouter(
           incident,
         });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("POST /api/sos/:id/acknowledge error:", error);
         return res.status(500).json({
           error: "Failed to acknowledge SOS incident.",
@@ -805,15 +719,22 @@ export function createIncidentsRouter(
         const { id } = req.params as { id: string };
         const body = req.body as ResolveSosBody;
 
-        const row = getIncidentById(db, id);
-        if (!row) {
+        const lookup = await store.getSosAlertById(authContext.organizationId, id);
+        if (!lookup.exists) {
           return res.status(404).json({
             error: "SOS incident not found.",
             code: "INCIDENT_NOT_FOUND",
           });
         }
+        if (!lookup.inOrganization || !lookup.incident) {
+          return res.status(403).json({
+            error: "Access denied for this organization's incident.",
+            code: "FORBIDDEN_TENANT",
+          });
+        }
 
-        const accessDenied = verifyIncidentAccess(db, authContext, row);
+        const row = lookup.incident;
+        const accessDenied = await verifyIncidentAccess(store, authContext, row);
         if (accessDenied) {
           return res.status(accessDenied.status).json({
             error: accessDenied.error,
@@ -836,29 +757,15 @@ export function createIncidentsRouter(
         const resolvedAt = new Date().toISOString();
         const resolutionNotes = body.resolution_notes.trim();
 
-        const result = db
-          .prepare(
-            `UPDATE Incidents_SOS
-             SET status = 'RESOLVED',
-                 lifecycle_status = 'RESOLVED',
-                 resolved_by = ?,
-                 resolved_at = ?,
-                 resolution_notes = ?,
-                 response_notes = ?
-             WHERE id = ?
-               AND organization_id = ?
-               AND UPPER(COALESCE(lifecycle_status, status)) IN ('ACTIVE', 'ACKNOWLEDGED')`
-          )
-          .run(
-            authContext.userId,
-            resolvedAt,
-            resolutionNotes,
-            resolutionNotes,
-            id,
-            authContext.organizationId
-          );
+        const resolveResult = await store.resolveSosAlert({
+          organizationId: authContext.organizationId,
+          alertId: id,
+          actorUserId: authContext.userId,
+          resolvedAt,
+          resolutionNotes,
+        });
 
-        if (result.changes === 0) {
+        if (!resolveResult.updated) {
           return res.status(409).json({
             error: "SOS incident state changed concurrently and could not be resolved.",
             code: "INVALID_STATE_TRANSITION",
@@ -885,8 +792,9 @@ export function createIncidentsRouter(
           },
         });
 
-        const updatedRow = getIncidentById(db, id);
-        const incident = updatedRow ? serializeIncidentRow(updatedRow) : null;
+        const incident = resolveResult.incident
+          ? serializeIncidentRow(resolveResult.incident)
+          : null;
 
         return res.json({
           success: true,
@@ -896,6 +804,12 @@ export function createIncidentsRouter(
           incident,
         });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("POST /api/sos/:id/resolve error:", error);
         return res.status(500).json({
           error: "Failed to resolve SOS incident.",

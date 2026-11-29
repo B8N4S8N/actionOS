@@ -387,6 +387,9 @@ export const clients = pgTable(
     primaryFacilityId: uuid("primary_facility_id").references(() => facilities.id, {
       onDelete: "set null",
     }),
+    assignedCaseManagerId: uuid("assigned_case_manager_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
     firstName: text("first_name").notNull(),
     lastName: text("last_name").notNull(),
     imageUrl: text("image_url"),
@@ -411,6 +414,7 @@ export const clients = pgTable(
   (table) => [
     index("clients_org_idx").on(table.organizationId),
     index("clients_facility_idx").on(table.primaryFacilityId),
+    index("clients_assigned_cm_idx").on(table.assignedCaseManagerId),
   ]
 );
 
@@ -430,6 +434,7 @@ export const caseAssignments = pgTable(
     facilityId: uuid("facility_id").references(() => facilities.id, { onDelete: "set null" }),
     roleInCase: text("role_in_case").notNull().default("primary"),
     active: boolean("active").notNull().default(true),
+    assignedBy: uuid("assigned_by").references(() => users.id, { onDelete: "set null" }),
     assignedAt: timestamp("assigned_at", { withTimezone: true }).notNull().defaultNow(),
     unassignedAt: timestamp("unassigned_at", { withTimezone: true }),
   },
@@ -471,9 +476,7 @@ export const clientRoster = pgTable(
     organizationId: uuid("organization_id")
       .notNull()
       .references(() => organizations.id, { onDelete: "cascade" }),
-    clientId: uuid("client_id")
-      .notNull()
-      .references(() => clients.id, { onDelete: "cascade" }),
+    clientId: uuid("client_id").references(() => clients.id, { onDelete: "cascade" }),
     facilityId: uuid("facility_id")
       .notNull()
       .references(() => facilities.id, { onDelete: "cascade" }),
@@ -525,6 +528,9 @@ export const outreachInteractions = pgTable(
     locationDesc: text("location_desc"),
     servicesProvided: text("services_provided"),
     notes: text("notes").notNull(),
+    aiAssisted: boolean("ai_assisted").notNull().default(false),
+    confirmedBy: uuid("confirmed_by").references(() => users.id, { onDelete: "set null" }),
+    confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -551,6 +557,13 @@ export const inventoryItems = pgTable(
     lowStockLimit: integer("low_stock_limit").notNull().default(10),
     qrData: text("qr_data"),
     broughtBy: text("brought_by"),
+    brand: text("brand"),
+    skuUpc: text("sku_upc"),
+    unitSize: text("unit_size"),
+    storageNotes: text("storage_notes"),
+    description: text("description"),
+    tagsJson: jsonb("tags_json").$type<string[]>().notNull().default([]),
+    profileSource: text("profile_source").notNull().default("manual"),
     updatedBy: uuid("updated_by").references(() => users.id, { onDelete: "set null" }),
     lastUpdated: timestamp("last_updated", { withTimezone: true }).notNull().defaultNow(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -598,6 +611,7 @@ export const maintenanceRequests = pgTable(
     facilityId: uuid("facility_id")
       .notNull()
       .references(() => facilities.id, { onDelete: "cascade" }),
+    roomId: uuid("room_id").references(() => rooms.id, { onDelete: "set null" }),
     requesterId: uuid("requester_id").references(() => users.id, { onDelete: "set null" }),
     assignedTo: uuid("assigned_to").references(() => users.id, { onDelete: "set null" }),
     description: text("description").notNull(),
@@ -610,6 +624,7 @@ export const maintenanceRequests = pgTable(
   (table) => [
     index("maintenance_requests_org_idx").on(table.organizationId),
     index("maintenance_requests_facility_idx").on(table.facilityId),
+    index("maintenance_requests_room_idx").on(table.roomId),
   ]
 );
 
@@ -620,16 +635,21 @@ export const sosAlerts = pgTable(
     organizationId: uuid("organization_id")
       .notNull()
       .references(() => organizations.id, { onDelete: "cascade" }),
-    facilityId: uuid("facility_id")
-      .notNull()
-      .references(() => facilities.id, { onDelete: "cascade" }),
+    facilityId: uuid("facility_id").references(() => facilities.id, { onDelete: "set null" }),
     triggeredBy: uuid("triggered_by").references(() => users.id, { onDelete: "set null" }),
     acknowledgedBy: uuid("acknowledged_by").references(() => users.id, { onDelete: "set null" }),
     resolvedBy: uuid("resolved_by").references(() => users.id, { onDelete: "set null" }),
     severity: text("severity").notNull().default("HIGH"),
     locationDescription: text("location_description"),
+    description: text("description"),
     status: text("status").notNull().default("ACTIVE"),
     deliveryStatus: text("delivery_status").notNull().default("QUEUED"),
+    deliveryReceiptsJson: jsonb("delivery_receipts_json")
+      .$type<Array<Record<string, unknown>>>()
+      .notNull()
+      .default([]),
+    deliveryWarning: text("delivery_warning"),
+    acknowledgmentNote: text("acknowledgment_note"),
     responseNotes: text("response_notes"),
     triggeredAt: timestamp("triggered_at", { withTimezone: true }).notNull().defaultNow(),
     acknowledgedAt: timestamp("acknowledged_at", { withTimezone: true }),
@@ -715,6 +735,106 @@ export const hmisRecords = pgTable(
 );
 
 // ============================================================================
+// Resident Portal Tables (WS-2D / Phase 3)
+// ============================================================================
+
+export const portalPreferences = pgTable(
+  "portal_preferences",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    language: text("language").notNull().default("en"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("portal_preferences_org_idx").on(table.organizationId),
+    uniqueIndex("portal_preferences_org_user_uq").on(table.organizationId, table.userId),
+  ]
+);
+
+export const portalRequests = pgTable(
+  "portal_requests",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    facilityId: uuid("facility_id").references(() => facilities.id, { onDelete: "set null" }),
+    category: text("category").notNull(),
+    title: text("title").notNull(),
+    description: text("description").notNull(),
+    preferredTime: text("preferred_time"),
+    priority: text("priority").notNull().default("normal"),
+    status: text("status").notNull().default("submitted"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("portal_requests_org_idx").on(table.organizationId),
+    index("portal_requests_user_idx").on(table.organizationId, table.userId),
+  ]
+);
+
+export const portalMessages = pgTable(
+  "portal_messages",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    requestId: uuid("request_id").references(() => portalRequests.id, { onDelete: "set null" }),
+    senderType: text("sender_type").notNull(),
+    senderId: uuid("sender_id").references(() => users.id, { onDelete: "set null" }),
+    subject: text("subject"),
+    body: text("body").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("portal_messages_org_idx").on(table.organizationId),
+    index("portal_messages_user_idx").on(table.organizationId, table.userId),
+  ]
+);
+
+export const portalDocuments = pgTable(
+  "portal_documents",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    facilityId: uuid("facility_id").references(() => facilities.id, { onDelete: "set null" }),
+    category: text("category").notNull().default("general"),
+    containsPhi: boolean("contains_phi").notNull().default(false),
+    fileName: text("file_name").notNull(),
+    mimeType: text("mime_type").notNull(),
+    fileSizeBytes: integer("file_size_bytes").notNull(),
+    storageBucket: text("storage_bucket").notNull(),
+    storageKey: text("storage_key").notNull().unique(),
+    uploadStatus: text("upload_status").notNull().default("ready"),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("portal_documents_org_idx").on(table.organizationId),
+    index("portal_documents_user_idx").on(table.organizationId, table.userId),
+  ]
+);
+
+// ============================================================================
 // Append-Only Audit Log (Immutable via PostgreSQL Trigger)
 // ============================================================================
 
@@ -775,6 +895,10 @@ export const TENANT_SCOPED_TABLES = [
   "activity_logs",
   "tasks_work_orders",
   "hmis_records",
+  "portal_preferences",
+  "portal_requests",
+  "portal_messages",
+  "portal_documents",
   "audit_logs",
 ] as const;
 
@@ -810,5 +934,9 @@ export const schema = {
   activityLogs,
   tasksWorkOrders,
   hmisRecords,
+  portalPreferences,
+  portalRequests,
+  portalMessages,
+  portalDocuments,
   auditLogs,
 };

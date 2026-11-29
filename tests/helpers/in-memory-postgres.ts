@@ -12,6 +12,11 @@ const BOOLEAN_COLUMNS = new Set([
   "is_primary",
   "enabled",
   "is_default",
+  "active",
+  "is_sensitive",
+  "ai_assisted",
+  "needs_sync",
+  "contains_phi",
 ]);
 const JSON_COLUMNS = new Set([
   "settings_json",
@@ -19,6 +24,10 @@ const JSON_COLUMNS = new Set([
   "facility_ids",
   "layout_json",
   "metadata",
+  "certifications_json",
+  "tags_json",
+  "items_json",
+  "delivery_receipts_json",
 ]);
 
 export interface RecordedRlsSetting {
@@ -151,9 +160,9 @@ function translatePgToSqlite(
     workingParams = rewritten.params;
   }
 
-  // Strip PostgreSQL type casts such as ::uuid, ::text, ::jsonb, ::timestamptz
+  // Strip PostgreSQL type casts such as ::uuid, ::text, ::jsonb, ::numeric, ::timestamptz
   workingSql = workingSql.replace(
-    /::\s*(?:uuid|text|jsonb|json|boolean|integer|bigint|timestamptz|timestamp(?:\s+with(?:out)?\s+time\s+zone)?)/gi,
+    /::\s*(?:uuid|text|jsonb|json|boolean|integer|bigint|numeric|real|double\s+precision|timestamptz|timestamp(?:\s+with(?:out)?\s+time\s+zone)?)/gi,
     ""
   );
 
@@ -377,6 +386,270 @@ export class InMemoryPgPool {
         "ip_address" TEXT,
         "user_agent" TEXT,
         "metadata" TEXT NOT NULL DEFAULT '{}',
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "clients" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "primary_facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "assigned_case_manager_id" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "first_name" TEXT NOT NULL,
+        "last_name" TEXT NOT NULL,
+        "image_url" TEXT,
+        "animal_info" TEXT,
+        "summary" TEXT,
+        "dob" TEXT,
+        "gender" TEXT,
+        "identity" TEXT,
+        "phone" TEXT,
+        "email" TEXT,
+        "medical_issues" TEXT,
+        "addictions" TEXT,
+        "medications" TEXT,
+        "hmis_id" TEXT,
+        "roi_status" TEXT NOT NULL DEFAULT 'none',
+        "roi_url" TEXT,
+        "tags" TEXT,
+        "status" TEXT NOT NULL DEFAULT 'active',
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "case_assignments" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "client_id" TEXT NOT NULL REFERENCES "clients"("id") ON DELETE CASCADE,
+        "staff_user_id" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+        "facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "role_in_case" TEXT NOT NULL DEFAULT 'primary',
+        "active" INTEGER NOT NULL DEFAULT 1,
+        "assigned_by" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "assigned_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "unassigned_at" TEXT
+      );
+
+      CREATE TABLE "rooms" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "facility_id" TEXT NOT NULL REFERENCES "facilities"("id") ON DELETE CASCADE,
+        "room_number" TEXT NOT NULL,
+        "room_type" TEXT NOT NULL DEFAULT 'standard',
+        "capacity" INTEGER NOT NULL DEFAULT 1,
+        "status" TEXT NOT NULL DEFAULT 'available',
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE("facility_id", "room_number")
+      );
+
+      CREATE TABLE "client_roster" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "client_id" TEXT REFERENCES "clients"("id") ON DELETE CASCADE,
+        "facility_id" TEXT NOT NULL REFERENCES "facilities"("id") ON DELETE CASCADE,
+        "room_id" TEXT REFERENCES "rooms"("id") ON DELETE SET NULL,
+        "check_in_date" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "check_out_date" TEXT,
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "case_notes" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "client_id" TEXT NOT NULL REFERENCES "clients"("id") ON DELETE CASCADE,
+        "facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "author_id" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "note" TEXT NOT NULL,
+        "is_sensitive" INTEGER NOT NULL DEFAULT 1,
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "outreach_interactions" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "client_id" TEXT REFERENCES "clients"("id") ON DELETE SET NULL,
+        "user_id" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "location_desc" TEXT,
+        "services_provided" TEXT,
+        "notes" TEXT NOT NULL,
+        "ai_assisted" INTEGER NOT NULL DEFAULT 0,
+        "confirmed_by" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "confirmed_at" TEXT,
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "inventory_items" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "facility_id" TEXT NOT NULL REFERENCES "facilities"("id") ON DELETE CASCADE,
+        "category" TEXT NOT NULL DEFAULT 'general',
+        "item_name" TEXT NOT NULL,
+        "quantity" REAL NOT NULL DEFAULT 0,
+        "unit" TEXT NOT NULL DEFAULT 'units',
+        "min_threshold" REAL,
+        "low_stock_limit" INTEGER NOT NULL DEFAULT 10,
+        "qr_data" TEXT,
+        "brought_by" TEXT,
+        "brand" TEXT,
+        "sku_upc" TEXT,
+        "unit_size" TEXT,
+        "storage_notes" TEXT,
+        "description" TEXT,
+        "tags_json" TEXT NOT NULL DEFAULT '[]',
+        "profile_source" TEXT NOT NULL DEFAULT 'manual',
+        "updated_by" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "last_updated" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "inventory_transactions" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "facility_id" TEXT NOT NULL REFERENCES "facilities"("id") ON DELETE CASCADE,
+        "item_id" TEXT REFERENCES "inventory_items"("id") ON DELETE SET NULL,
+        "staff_id" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "client_id" TEXT REFERENCES "clients"("id") ON DELETE SET NULL,
+        "use_case" TEXT,
+        "transaction_type" TEXT NOT NULL,
+        "quantity_delta" REAL,
+        "items_json" TEXT NOT NULL DEFAULT '[]',
+        "image_url" TEXT,
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "maintenance_requests" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "facility_id" TEXT NOT NULL REFERENCES "facilities"("id") ON DELETE CASCADE,
+        "room_id" TEXT REFERENCES "rooms"("id") ON DELETE SET NULL,
+        "requester_id" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "assigned_to" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "description" TEXT NOT NULL,
+        "status" TEXT NOT NULL DEFAULT 'open',
+        "priority" TEXT NOT NULL DEFAULT 'medium',
+        "resolved_at" TEXT,
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "sos_alerts" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "triggered_by" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "acknowledged_by" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "resolved_by" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "severity" TEXT NOT NULL DEFAULT 'HIGH',
+        "location_description" TEXT,
+        "description" TEXT,
+        "status" TEXT NOT NULL DEFAULT 'ACTIVE',
+        "delivery_status" TEXT NOT NULL DEFAULT 'QUEUED',
+        "delivery_receipts_json" TEXT NOT NULL DEFAULT '[]',
+        "delivery_warning" TEXT,
+        "acknowledgment_note" TEXT,
+        "response_notes" TEXT,
+        "triggered_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "acknowledged_at" TEXT,
+        "resolved_at" TEXT
+      );
+
+      CREATE TABLE "activity_logs" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "user_id" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "raw_content" TEXT,
+        "ai_summary" TEXT,
+        "tags_json" TEXT NOT NULL DEFAULT '[]',
+        "needs_sync" INTEGER NOT NULL DEFAULT 0,
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "tasks_work_orders" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "created_by" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "assigned_to" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "assigned_to_role" TEXT,
+        "category" TEXT,
+        "priority" TEXT NOT NULL DEFAULT 'medium',
+        "title" TEXT,
+        "description" TEXT NOT NULL,
+        "status" TEXT NOT NULL DEFAULT 'open',
+        "due_date" TEXT,
+        "completed_at" TEXT,
+        "linked_client_id" TEXT REFERENCES "clients"("id") ON DELETE SET NULL,
+        "linked_log_id" TEXT REFERENCES "activity_logs"("id") ON DELETE SET NULL,
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "hmis_records" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "client_id" TEXT REFERENCES "clients"("id") ON DELETE SET NULL,
+        "client_name_hash" TEXT NOT NULL,
+        "encrypted_payload" TEXT NOT NULL,
+        "encryption_key_version" TEXT NOT NULL DEFAULT 'v1',
+        "created_by" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "portal_preferences" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "user_id" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+        "language" TEXT NOT NULL DEFAULT 'en',
+        "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE("organization_id", "user_id")
+      );
+
+      CREATE TABLE "portal_requests" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "user_id" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+        "facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "category" TEXT NOT NULL,
+        "title" TEXT NOT NULL,
+        "description" TEXT NOT NULL,
+        "preferred_time" TEXT,
+        "priority" TEXT NOT NULL DEFAULT 'normal',
+        "status" TEXT NOT NULL DEFAULT 'submitted',
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "portal_messages" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "user_id" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+        "request_id" TEXT REFERENCES "portal_requests"("id") ON DELETE SET NULL,
+        "sender_type" TEXT NOT NULL,
+        "sender_id" TEXT REFERENCES "users"("id") ON DELETE SET NULL,
+        "subject" TEXT,
+        "body" TEXT NOT NULL,
+        "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE TABLE "portal_documents" (
+        "id" TEXT PRIMARY KEY,
+        "organization_id" TEXT NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+        "user_id" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+        "facility_id" TEXT REFERENCES "facilities"("id") ON DELETE SET NULL,
+        "category" TEXT NOT NULL DEFAULT 'general',
+        "contains_phi" INTEGER NOT NULL DEFAULT 0,
+        "file_name" TEXT NOT NULL,
+        "mime_type" TEXT NOT NULL,
+        "file_size_bytes" INTEGER NOT NULL,
+        "storage_bucket" TEXT NOT NULL,
+        "storage_key" TEXT NOT NULL UNIQUE,
+        "upload_status" TEXT NOT NULL DEFAULT 'ready',
+        "notes" TEXT,
         "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
       );
     `);
