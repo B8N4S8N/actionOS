@@ -121,7 +121,7 @@ describe("Drizzle SQL migrations, RLS policies, and audit immutability trigger",
       .join("\n\n");
   };
 
-  it("registers schema, RLS/audit, DEC-15, and INFRA-01 auth/tenant persistence migrations in Drizzle journal", () => {
+  it("registers schema, RLS/audit, DEC-15, INFRA-01, and RLS hardening migrations in Drizzle journal", () => {
     expect(fs.existsSync(journalPath)).toBe(true);
     const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as {
       entries: Array<{ tag: string }>;
@@ -131,6 +131,55 @@ describe("Drizzle SQL migrations, RLS policies, and audit immutability trigger",
     expect(tags).toContain("0001_rls_and_audit_immutability");
     expect(tags).toContain("0002_org_invitations_and_plan_tier");
     expect(tags).toContain("0003_auth_tenant_dashboard_persistence");
+    expect(tags).toContain("0004_rls_security_hardening");
+  });
+
+  it("hardens Supabase PostgREST roles, global table RLS, function search_path, and RLS initplans in 0004", () => {
+    const m0004 = fs.readFileSync(
+      path.join(drizzleDir, "0004_rls_security_hardening.sql"),
+      "utf8"
+    );
+
+    // Guarded anon/authenticated privilege lockdown for both Supabase and vanilla Postgres
+    expect(m0004).toContain("pg_catalog.pg_roles");
+    expect(m0004).toContain("ARRAY['anon', 'authenticated']");
+    expect(m0004).toContain("REVOKE ALL ON SCHEMA public FROM %I");
+    expect(m0004).toContain("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I");
+    expect(m0004).toContain("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I");
+    expect(m0004).toContain("ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I");
+    expect(m0004).toContain("ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM %I");
+
+    // Global identity/RBAC tables enable & force RLS with backend-only policy
+    for (const globalTable of ["users", "permissions", "role_permissions"]) {
+      expect(m0004).toContain(`ALTER TABLE "public"."${globalTable}" ENABLE ROW LEVEL SECURITY;`);
+      expect(m0004).toContain(`ALTER TABLE "public"."${globalTable}" FORCE ROW LEVEL SECURITY;`);
+      expect(m0004).toContain(`ON "public"."${globalTable}"`);
+    }
+    expect(m0004).toContain("(SELECT current_user) NOT IN ('anon', 'authenticated')");
+
+    // Immutable search_path on functions
+    expect(m0004).toMatch(/CREATE OR REPLACE FUNCTION "public"\."app_current_org_id"\(\)[\s\S]*SET search_path = ''/);
+    expect(m0004).toMatch(/CREATE OR REPLACE FUNCTION "public"\."prevent_audit_log_mutation"\(\)[\s\S]*SET search_path = ''/);
+    expect(m0004).toContain("pg_catalog.current_setting('app.current_org_id', true)");
+
+    // Initplan-wrapped current_setting across all tenant & bootstrap policies
+    for (const tableName of TENANT_SCOPED_TABLES) {
+      expect(m0004, `Missing initplan-hardened policy for ${tableName}`).toContain(
+        `ON "public"."${tableName}"`
+      );
+    }
+    expect(m0004).toContain("NULLIF((SELECT current_setting('app.current_org_id', true)), '')::uuid");
+    expect(m0004).toContain("NULLIF((SELECT current_setting('app.current_user_id', true)), '')::uuid");
+    expect(m0004).toContain("NULLIF((SELECT current_setting('app.invite_token_hash', true)), '')");
+    expect(m0004).not.toMatch(/DISABLE ROW LEVEL SECURITY/i);
+  });
+
+  it("avoids concurrent Promise.all queries on a single pg transaction client in tenant-store-postgres", () => {
+    const pgStoreSource = fs.readFileSync(
+      path.join(projectRoot, "server", "db", "tenant-store-postgres.ts"),
+      "utf8"
+    );
+    expect(pgStoreSource).not.toMatch(/Promise\.(all|allSettled|race|any)\s*\(/);
   });
 
   it("keeps 0003 migration aligned with schema columns, system roles seed, and narrow pre-tenant SELECT RLS", () => {

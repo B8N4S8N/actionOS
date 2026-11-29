@@ -80,20 +80,20 @@ When `DATABASE_URL` is configured:
 - No local SQLite file is created or required, and if Postgres is unreachable the server fails honestly with HTTP `503 DATABASE_UNREACHABLE` instead of falling back to `/tmp`.
 - **Phase 3 scope note:** Operational tables (`clients`, `inventory`, `rooms`, `incidents`, `tasks`, `outreach`) remain on SQLite when `DATABASE_URL` is unset and return HTTP `503 STORAGE_NOT_MIGRATED` in Postgres mode until Phase 3 migration completes.
 
-Apply versioned Drizzle migrations (`drizzle/0000`–`0003`) before deploying against a Postgres database:
+Apply versioned Drizzle migrations (`drizzle/0000`–`0004`) before deploying against a Postgres database using the **migration / owner role** (e.g. Supabase `postgres`):
 
 ```bash
-DATABASE_URL="postgresql://..." npm run db:migrate
+DATABASE_URL="postgresql://postgres.<ref>:<password>@<pooler-or-direct-host>:5432/postgres?sslmode=require" npm run db:migrate
 ```
 
-Optional one-time idempotent repair CLI for any organization missing an `org_admin` membership (automatically targets Postgres when `DATABASE_URL` is set):
+Optional one-time idempotent repair CLI for any organization missing an `org_admin` membership (automatically targets Postgres when `DATABASE_URL` is set; run with the **migration / owner role** so it can scan across organizations):
 
 ```bash
-DATABASE_URL="postgresql://..." npx tsx server/db/repair-org-admins.ts --dry-run
-DATABASE_URL="postgresql://..." npx tsx server/db/repair-org-admins.ts --apply
+DATABASE_URL="postgresql://postgres.<ref>:<password>@<pooler-or-direct-host>:5432/postgres?sslmode=require" npx tsx server/db/repair-org-admins.ts --dry-run
+DATABASE_URL="postgresql://postgres.<ref>:<password>@<pooler-or-direct-host>:5432/postgres?sslmode=require" npx tsx server/db/repair-org-admins.ts --apply
 ```
 
-On Vercel, set `DATABASE_URL` in **Project Settings → Environment Variables** (use your Supabase pooled/transaction or session pooler connection string for runtime traffic, and run `npm run db:migrate` once against the direct Postgres connection string before promoting traffic).
+On Vercel, set `DATABASE_URL` in **Project Settings → Environment Variables** to the **Supabase Supavisor pooler URI** (IPv4-compatible session `:5432` or transaction `:6543` pooler) using a **dedicated `NOSUPERUSER NOBYPASSRLS` application role** (with `USAGE` on `public` and `SELECT, INSERT, UPDATE, DELETE` on `public` tables) so PostgreSQL RLS is actively enforced on runtime traffic. Keep `npm run db:migrate` and `server/db/repair-org-admins.ts` on the migration/owner (`postgres`) role.
 
 ### 4. Run Locally
 
