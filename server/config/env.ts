@@ -91,6 +91,10 @@ export function getServerConfig(): ServerConfig {
         .filter(Boolean)
     : [];
 
+  const sqliteDbPath = databaseUrl
+    ? process.env.ACTIONOS_DB_PATH?.trim() || path.join(os.tmpdir(), "actionos.db")
+    : resolveDatabasePath();
+
   return {
     nodeEnv,
     isProduction: nodeEnv === "production",
@@ -98,7 +102,7 @@ export function getServerConfig(): ServerConfig {
     isVercel: isServerlessEnvironment(),
     port: Number(process.env.PORT) || 3000,
     databaseUrl,
-    sqliteDbPath: resolveDatabasePath(),
+    sqliteDbPath,
     geminiApiKey,
     clerkSecretKey,
     clerkPublishableKey,

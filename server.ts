@@ -8,7 +8,12 @@ import {
   isServerlessEnvironment,
   resolveDatabasePath,
 } from "./server/config/env.js";
-import { getPostgresDb, withTenantContext } from "./server/db/postgres.js";
+import {
+  DatabaseUnavailableError,
+  getPostgresDb,
+  isDatabaseConnectionError,
+  withTenantContext,
+} from "./server/db/postgres.js";
 import { initDatabase } from "./server/db/sqlite.js";
 import { getAiClient } from "./server/services/ai.js";
 import { createAuditService, logAuditEvent } from "./server/services/audit.js";
@@ -78,13 +83,25 @@ export default async function handler(
   } catch (error) {
     console.error("[Serverless] Failed to initialize Express app:", error);
     if (!res.headersSent) {
-      res.statusCode = 500;
+      const isDbUnavailable =
+        error instanceof DatabaseUnavailableError || isDatabaseConnectionError(error);
+      res.statusCode = isDbUnavailable ? 503 : 500;
       res.setHeader("Content-Type", "application/json");
       res.end(
-        JSON.stringify({
-          error: "Server initialization failed. Please try again later.",
-          code: "SERVER_INIT_ERROR",
-        })
+        JSON.stringify(
+          isDbUnavailable
+            ? {
+                error:
+                  error instanceof DatabaseUnavailableError
+                    ? error.message
+                    : "Database is unreachable. Please verify DATABASE_URL and database connectivity.",
+                code: "DATABASE_UNREACHABLE",
+              }
+            : {
+                error: "Server initialization failed. Please try again later.",
+                code: "SERVER_INIT_ERROR",
+              }
+        )
       );
     }
     return;

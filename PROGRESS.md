@@ -1,7 +1,7 @@
 # Action-OS Living Progress Tracker
 
 **Last Updated:** 2026-11-28 (PST)
-**Verified Base Commit:** `main` @ `d73988a` (PRs #39–#50 merged) + `WS-3A` (`ACT-12`, pending PR merge)
+**Verified Base Commit:** `main` @ `58a91f8` (PRs #39–#53 merged) + Phase 2 `INFRA-01` Postgres Auth & Tenant Persistence (pending PR merge)
 **Status Vocabulary (`MASTER_PLAN.md` §2):** `Verified` | `Implemented, unverified` | `Partial` | `Prototype` | `Blocked` | `Queued` | `Approved future`
 
 > No arbitrary completion percentages or unverified compliance claims are tracked here. Every gate advances only on merged PRs with passing unit/integration tests and verified build evidence. Formal HIPAA/SOC 2/BAA/external penetration testing remain Phase 7 prerequisites and are **not** claimed complete.
@@ -17,16 +17,17 @@
 | **Wave 0 (Phase 0)** | Safety, secret removal, truthful UI/docs (`WS-0A`); TS fixes, deps upgrade, test/CI harness (`WS-0B`); Vercel serverless handler & auth sign-out recovery | **Verified** | None | PRs #39 (`WS-0B`), #40 (`WS-0A`), #41 merged to `main` |
 | **Wave 1 (Phase 1–2)** | Modular server, Supabase Postgres + Drizzle migrations + RLS, append-only audit log (`WS-1A`); verified Clerk auth + tenant RBAC + Zod validation (`WS-1B`); self-serve org onboarding & email invites (`DEC-15`) | **Verified** | None | PRs #42 (`WS-1A`), #43 (`WS-1B`), #45 (`DEC-15`) merged to `main` |
 | **Wave 2 (Phase 3–4)** | Atomic facility-scoped Inventory (`WS-2A`) & AI Camera Product Profile Maker (`DEC-16`); ops API contracts, multi-bed occupancy & error handling (`WS-2B`); AES-256-GCM PHI encryption, caseload isolation & human-reviewed outreach AI (`WS-2C`); verified SOS delivery & `IncidentConsole` (`WS-2D`) | **Verified** | None | PRs #44 (`WS-2A`), #46 (`WS-2B`), #47 (`WS-2D`), #49 (`DEC-16`), #50 (`WS-2C`) merged to `main` |
-| **Wave 3 (Phase 5–6)** | Real Resident Self-Service Portal APIs (`WS-3B`) + Unified customizable, permission-aware `/dashboard` staff shell Compose/Grants/Customize (`WS-3A` / `ACT-12`) | **Implemented (WS-3B Verified; WS-3A pending PR merge)** | Merge of `WS-3A` PR | PR #48 (`WS-3B`) merged to `main`; `WS-3A` implemented & verified locally (25 test files / 132 tests passing, 0 lint errors, client + server builds green) |
+| **Wave 3 (Phase 5–6)** | Real Resident Self-Service Portal APIs (`WS-3B`) + Unified customizable, permission-aware `/dashboard` staff shell Compose/Grants/Customize (`WS-3A` / `ACT-12`) + Org Creator `org_admin` Guarantee | **Verified** | None | PRs #48 (`WS-3B`), #51 (`WS-3A`), and #52 (`org_admin` fix & repair) merged to `main` |
+| **Phase 2 Durable Persistence (`INFRA-01`, `DEC-05`)** | Move auth, org, facility, membership, role, invitation, entitlement, dashboard config, and admin user/location storage off per-container SQLite onto shared Supabase Postgres via Drizzle (`DATABASE_URL`) | **Implemented, awaiting live Postgres migration & PR merge** | Run `npm run db:migrate` against live Supabase Postgres, set `DATABASE_URL` on Vercel, merge PR | Unified `TenantStore` (`server/db/tenant-store*.ts`), Drizzle migration `0003_auth_tenant_dashboard_persistence.sql`, and Postgres persistence test suite (verified locally against stateful Drizzle/Postgres test double; live Supabase Postgres migration not yet executed) |
 | **Phase 7 (Commercial & Compliance)** | Internal `/platform` operator SaaS (`DEC-03`), billing, observability, legal/BAA & compliance readiness | **Approved future** | Wave 3 merge, `DEC-03`, `DEC-06`, `DEC-13` | Deferred per `DEC-03` |
 
 ---
 
-## 2. Current Build & Quality Snapshot (`WS-3A` branch off `main` @ `d73988a`)
+## 2. Current Build & Quality Snapshot (`cursor/phase2-postgres-auth-tenant-storage` merged with `main` @ `58a91f8`)
 
 - `npm run lint` (`tsc --noEmit && eslint .`): **Pass** (exit 0; 0 errors)
-- `npm test` (`vitest run`): **Pass** (exit 0; **25 test files / 132 tests passing**)
-- `npm run build` (`vite build && tsc -p tsconfig.server.json`): **Pass** (exit 0; lazy-loaded module chunks generated for all 8 dashboard modules, server bundle compiled cleanly with Vercel serverless export preserved)
+- `npm test` (`vitest run`): **Pass** (exit 0; **28 test files / 158 tests passing**, including PR #53 cold-start bootstrap auth tests on SQLite and Postgres parity + cross-instance serverless persistence tests run against an in-memory Drizzle/Postgres SQL test double because no local Postgres server is installed in the sandbox)
+- `npm run build` (`vite build && tsc -p tsconfig.server.json`): **Pass** (exit 0; client + server bundles compiled cleanly with Vercel serverless export preserved)
 
 ---
 
@@ -42,7 +43,7 @@
 | `PRIV-01` | Plaintext PHI in SQLite, Base64 HMIS, raw PHI sent to Gemini, no PHI read audit | **Verified (technical controls)** | `WS-0A`, `WS-2C` | PRs #40 & #50 (AES-256-GCM field encryption, caseload scoping, PII redaction before AI, read audit logging). Formal HIPAA legal/BAA program remains Phase 7 (`DEC-06`). |
 | `SAFE-01` | `SOSSwipe` falsely claimed staff notification with zero delivery/ack | **Verified** | `WS-0A`, `WS-2D` | PRs #40 & #47 (truthful non-emergency guidance, verified delivery statuses, lifecycle workflow & `IncidentConsole`) |
 | `DATA-01` | Inventory transactions allowed negative deltas/stock & non-atomic overwrites | **Verified** | `WS-2A` | PR #44 (atomic facility-scoped transactions, positive quantity enforcement, non-negative stock guards) |
-| `INFRA-01` | Committed local SQLite + incompatible `vercel.json` / non-exported `app` | **Verified** | `WS-1A`, PR #41 | PRs #41 & #42 (Vercel serverless handler export, modular `server/`, Supabase Postgres + Drizzle schema/migrations) |
+| `INFRA-01` | Committed local SQLite + incompatible `vercel.json` / non-exported `app` + per-container SQLite auth/tenant persistence on Vercel | **Implemented (auth/tenant/dashboard/audit on shared Postgres via `DATABASE_URL`; Phase 3 operational tables queued; live Supabase migration pending)** | `WS-1A`, PR #41, Phase 2 `INFRA-01` | PRs #41 & #42 + unified `TenantStore` (`server/db/tenant-store-postgres.ts`), migration `0003_auth_tenant_dashboard_persistence.sql`, zero-SQLite serverless startup & `503 DATABASE_UNREACHABLE` guard (verified against Drizzle/Postgres test double; live `npm run db:migrate` not yet run) |
 | `SECRET-01` | `vite.config.ts` defined client-side `process.env.GEMINI_API_KEY` | **Verified** | `WS-0A` | PR #40 (`GEMINI_API_KEY` absent from `dist/`) |
 
 ### P1 Integration, Reliability & Quality Items
@@ -79,4 +80,5 @@
 ## 4. Changelog
 
 - **2026-11-28 (PST):** Completed Waves 0–2 and Wave 3B (`WS-0B` PR #39, `WS-0A` PR #40, Vercel serverless & auth recovery PR #41, `WS-1A` PR #42, `WS-1B` PR #43, `WS-2A` PR #44, `DEC-15` Onboarding & Invites PR #45, `WS-2B` PR #46, `WS-2D` SOS & `IncidentConsole` PR #47, `WS-3B` Resident Portal PR #48, `DEC-16` Inventory AI Product Profile Maker PR #49, `WS-2C` PHI Encryption & Caseload Isolation PR #50).
-- **2026-11-28 (PST):** Implemented `WS-3A` (`ACT-12`): unified, customizable, permission-aware `/dashboard` staff shell with authoritative server module catalog (`shared/modules.ts`), backend Compose/Entitlements/Grants/Customize APIs (`server/routes/dashboard.ts`, `server/services/dashboard.ts`, `server/validation/dashboard.ts`), lazy-loaded `src/modules/registry.ts`, `TenantDashboardShell`, `DashboardCustomizer`, `DashboardAdminControls`, backward-compatible legacy staff route redirects into `/dashboard?module=<key>`, strict resident `/client` isolation, and 12 new integration tests (25 test files / 132 tests passing, 0 lint errors, client + server builds green).
+- **2026-11-28 (PST):** Implemented `WS-3A` (`ACT-12`, PR #51) and org creator `org_admin` guarantee + idempotent repair CLI (PR #52), both merged to `main`.
+- **2026-11-28 (PST):** Implemented Phase 2 `INFRA-01` / `DEC-05` shared Postgres persistence for auth, organizations, facilities, memberships, roles, invitations, module entitlements, dashboard configs/templates/grants/layouts, admin users/locations, and org-admin repair: added unified `TenantStore` (`server/db/tenant-store.ts`, `server/db/tenant-store-postgres.ts`, `server/db/tenant-store-sqlite.ts`), Drizzle migration `drizzle/0003_auth_tenant_dashboard_persistence.sql` (new org/template columns, unique indexes, canonical system role seed, narrow SELECT-only bootstrap RLS policies), serverless-safe zero-SQLite startup with honest `503 DATABASE_UNREACHABLE` failure when `DATABASE_URL` is unreachable, and Postgres persistence + cross-instance serverless tests (`tests/server/postgres-tenant-persistence.test.ts`, using an in-memory Drizzle/Postgres SQL test double since no local Postgres daemon is installed). Apply with `DATABASE_URL="..." npm run db:migrate` before enabling `DATABASE_URL` in Vercel.

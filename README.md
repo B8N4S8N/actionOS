@@ -22,9 +22,9 @@ A configurable, multi-tenant nonprofit operations platform in active early-acces
 ## Current Tech Stack (Baseline)
 
 - **Frontend:** React 19, TypeScript, Vite 6, Tailwind CSS 4, React Router 7, Motion, Lucide React
-- **Backend:** Express.js (`server.ts`, refactoring into modular services in Wave 1)
-- **Database:** Local SQLite (`better-sqlite3`) for local development/prototyping today; migrating to **Supabase PostgreSQL + Drizzle ORM** on a **persistent Node host** in Wave 1 (`DEC-05`)
-- **Authentication:** Clerk (`@clerk/clerk-react` + `@clerk/express`, server-side JWT verification enforced in Wave 1 per `DEC-04`)
+- **Backend:** Express.js (`server.ts`, modular `server/routes/`, `server/services/`, `server/db/`)
+- **Database:** Shared **Supabase PostgreSQL + Drizzle ORM** (`DATABASE_URL`) for auth, organizations, facilities, memberships, roles, invitations, module entitlements, dashboard configs, admin users/locations, and append-only audit logs (`INFRA-01`, `DEC-05`); automatic local SQLite (`better-sqlite3`) fallback when `DATABASE_URL` is unset for local development and tests
+- **Authentication:** Clerk (`@clerk/clerk-react` + `@clerk/express`, server-side JWT verification enforced per `DEC-04`)
 - **AI (Server-Side Only):** Google Gemini API (`@google/genai`); API keys are strictly server-side and are never bundled into client assets
 
 ---
@@ -61,8 +61,11 @@ CLERK_SECRET_KEY=sk_test_...
 # Google Gemini AI (https://ai.google.dev) — server-side only
 GEMINI_API_KEY=AIza...
 
-# Optional: Production Postgres connection (Wave 1+)
-# DATABASE_URL=postgresql://user:pass@host/db
+# Shared PostgreSQL connection (Supabase Postgres — required on Vercel / multi-instance deployments)
+# When set, auth, orgs, facilities, memberships, roles, invitations, entitlements,
+# dashboard config, admin users/locations, and audit logs persist in Postgres via Drizzle.
+# When unset, local SQLite (better-sqlite3) is used for local dev and automated tests.
+# DATABASE_URL=postgresql://postgres:<password>@<host>:5432/postgres?sslmode=require
 
 # Optional: Encryption key (Wave 1+/2+)
 # ENCRYPTION_KEY=your-secret-key
@@ -70,7 +73,29 @@ GEMINI_API_KEY=AIza...
 
 > If `VITE_CLERK_PUBLISHABLE_KEY` is missing, the frontend renders an explicit configuration error screen rather than falling back to a hardcoded key.
 
-### 3. Run Locally
+### 3. Database Setup & Migrations (Supabase Postgres / Vercel)
+
+When `DATABASE_URL` is configured:
+- The server routes all auth, organization, facility, membership, role, invitation, entitlement, dashboard config, admin user/location, and audit log reads/writes through **Drizzle ORM on Postgres** (`server/db/tenant-store-postgres.ts`), enforcing `organization_id` scoping and PostgreSQL RLS session context (`app.current_org_id`).
+- No local SQLite file is created or required, and if Postgres is unreachable the server fails honestly with HTTP `503 DATABASE_UNREACHABLE` instead of falling back to `/tmp`.
+- **Phase 3 scope note:** Operational tables (`clients`, `inventory`, `rooms`, `incidents`, `tasks`, `outreach`) remain on SQLite when `DATABASE_URL` is unset and return HTTP `503 STORAGE_NOT_MIGRATED` in Postgres mode until Phase 3 migration completes.
+
+Apply versioned Drizzle migrations (`drizzle/0000`–`0003`) before deploying against a Postgres database:
+
+```bash
+DATABASE_URL="postgresql://..." npm run db:migrate
+```
+
+Optional one-time idempotent repair CLI for any organization missing an `org_admin` membership (automatically targets Postgres when `DATABASE_URL` is set):
+
+```bash
+DATABASE_URL="postgresql://..." npx tsx server/db/repair-org-admins.ts --dry-run
+DATABASE_URL="postgresql://..." npx tsx server/db/repair-org-admins.ts --apply
+```
+
+On Vercel, set `DATABASE_URL` in **Project Settings → Environment Variables** (use your Supabase pooled/transaction or session pooler connection string for runtime traffic, and run `npm run db:migrate` once against the direct Postgres connection string before promoting traffic).
+
+### 4. Run Locally
 
 ```bash
 npm run dev
@@ -83,11 +108,14 @@ npm run dev
 | Script | Command | Purpose |
 |---|---|---|
 | `npm run dev` | `tsx server.ts` | Start the Express + Vite development server |
-| `npm run build` | `vite build` | Build the frontend bundle into `dist/` |
+| `npm run build` | `npm run build:client && npm run build:server` | Build frontend (`dist/`) and compiled server (`dist-server/`) |
 | `npm run preview` | `vite preview` | Preview the built frontend bundle locally |
-| `npm run clean` | `rm -rf dist` | Remove frontend build artifacts |
-| `npm run lint` | `tsc --noEmit` | Run TypeScript typechecking |
-| `npm start` | `node server.ts` | Start server entrypoint (production build/start pipeline is being hardened in Wave 0 `WS-0B` & Wave 1 `WS-1A`) |
+| `npm run clean` | `rm -rf dist dist-server` | Remove build artifacts |
+| `npm run lint` | `tsc --noEmit && eslint .` | Run TypeScript typechecking and ESLint |
+| `npm test` | `vitest run` | Run the automated test suite |
+| `npm run db:migrate` | `tsx server/db/migrate.ts` | Apply versioned Drizzle migrations in `drizzle/` to `DATABASE_URL` |
+| `npm run db:generate` | `drizzle-kit generate` | Generate a new Drizzle SQL migration from `server/db/schema.ts` |
+| `npm start` | `NODE_ENV=production node dist-server/server.js` | Start the compiled production Express server |
 
 ---
 

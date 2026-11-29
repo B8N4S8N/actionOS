@@ -1,9 +1,15 @@
 import crypto from "crypto";
 import type Database from "better-sqlite3";
 import { Router } from "express";
+import { isDatabaseConnectionError } from "../db/postgres.js";
+import {
+  createTenantStore,
+  TenantStoreDomainError,
+  type TenantStore,
+} from "../db/tenant-store.js";
 import {
   getAuthContext,
-  verifyFacilityAccess,
+  verifyFacilityAccessWithStore,
   type AuthGuards,
 } from "../middleware/auth.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
@@ -17,11 +23,24 @@ import {
   updateAdminUserSchema,
 } from "../validation/schemas.js";
 
+function resolveTenantStore(storeOrDb: TenantStore | Database.Database): TenantStore {
+  if (
+    typeof storeOrDb === "object" &&
+    storeOrDb !== null &&
+    "backend" in storeOrDb &&
+    typeof (storeOrDb as TenantStore).listAdminUsers === "function"
+  ) {
+    return storeOrDb as TenantStore;
+  }
+  return createTenantStore({ sqliteDb: storeOrDb as Database.Database });
+}
+
 export function createAdminRouter(
-  db: Database.Database,
+  storeOrDb: TenantStore | Database.Database,
   auditService: AuditService,
   guards: AuthGuards
 ): Router {
+  const tenantStore = resolveTenantStore(storeOrDb);
   const router = Router();
 
   router.get(
@@ -29,21 +48,21 @@ export function createAdminRouter(
     guards.requireAuth,
     guards.requireTenant,
     guards.requireCapability("users:read"),
-    (_req, res) => {
-      const authContext = getAuthContext(res);
-      const users = db
-        .prepare(
-          `
-          SELECT u.*, ua.role_id, ua.location_id, r.name as role_name, l.name as location_name
-          FROM Users u
-          LEFT JOIN User_Access ua ON u.id = ua.user_id AND ua.organization_id = ?
-          LEFT JOIN Roles r ON ua.role_id = r.id
-          LEFT JOIN Locations l ON ua.location_id = l.id AND l.organization_id = ?
-          WHERE u.organization_id = ?
-        `
-        )
-        .all(authContext.organizationId, authContext.organizationId, authContext.organizationId);
-      res.json(users);
+    async (_req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        const users = await tenantStore.listAdminUsers(authContext.organizationId);
+        res.json(users);
+      } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
+        console.error("GET /api/admin/users error:", error);
+        res.status(500).json({ error: "Failed to fetch users", code: "USER_LIST_ERROR" });
+      }
     }
   );
 
@@ -63,63 +82,42 @@ export function createAdminRouter(
       const { id } = req.params;
       const auditCtx = extractRequestAuditContext(req);
 
-      const targetUser = db
-        .prepare("SELECT id, organization_id FROM Users WHERE id = ?")
-        .get(id) as { id: string; organization_id: string } | undefined;
+      try {
+        if (location_id) {
+          const facilityCheck = await verifyFacilityAccessWithStore(
+            tenantStore,
+            authContext,
+            location_id
+          );
+          if (!facilityCheck.ok) {
+            return res.status(facilityCheck.status ?? 403).json({
+              error: facilityCheck.error,
+              code: facilityCheck.code,
+            });
+          }
+        }
 
-      if (!targetUser) {
-        return res.status(404).json({ error: "User not found", code: "NOT_FOUND" });
-      }
-      if (targetUser.organization_id !== authContext.organizationId) {
-        return res.status(403).json({
-          error: "Access denied: user belongs to a different organization.",
-          code: "FORBIDDEN_TENANT",
+        const updateResult = await tenantStore.updateAdminUser({
+          organizationId: authContext.organizationId,
+          targetUserIdOrClerkId: id,
+          roleId: role_id,
+          locationId: location_id,
+          status,
         });
-      }
 
-      if (location_id) {
-        const facilityCheck = verifyFacilityAccess(db, authContext, location_id);
-        if (!facilityCheck.ok) {
-          return res.status(facilityCheck.status).json({
-            error: facilityCheck.error,
-            code: facilityCheck.code,
+        if (updateResult.ok === false) {
+          return res.status(updateResult.status).json({
+            error: updateResult.error,
+            code: updateResult.code,
           });
         }
-      }
-
-      try {
-        db.transaction(() => {
-          if (status) {
-            db.prepare("UPDATE Users SET status = ? WHERE id = ? AND organization_id = ?").run(
-              status,
-              id,
-              authContext.organizationId
-            );
-          }
-          if (role_id && location_id) {
-            const hasAccess = db
-              .prepare(
-                "SELECT COUNT(*) as count FROM User_Access WHERE user_id = ? AND organization_id = ?"
-              )
-              .get(id, authContext.organizationId) as { count: number };
-            if (hasAccess.count > 0) {
-              db.prepare(
-                "UPDATE User_Access SET role_id = ?, location_id = ? WHERE user_id = ? AND organization_id = ?"
-              ).run(role_id, location_id, id, authContext.organizationId);
-            } else {
-              db.prepare(
-                "INSERT INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-              ).run(id, role_id, location_id, authContext.organizationId);
-            }
-          }
-        })();
 
         await auditService.record({
           actorId: authContext.userId,
           organizationId: authContext.organizationId,
           facilityId: location_id ?? authContext.facilityId,
           resourceType: "user",
-          resourceId: id,
+          resourceId: updateResult.resolvedUserId,
           action: "USER_UPDATED_BY_ADMIN",
           ipAddress: auditCtx.ipAddress,
           userAgent: auditCtx.userAgent,
@@ -132,6 +130,15 @@ export function createAdminRouter(
 
         res.json({ success: true });
       } catch (e) {
+        if (e instanceof TenantStoreDomainError) {
+          return res.status(e.statusCode).json({ error: e.message, code: e.code });
+        }
+        if (isDatabaseConnectionError(e)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error(e);
         res.status(500).json({ error: "Failed to update user", code: "USER_UPDATE_ERROR" });
       }
@@ -154,39 +161,33 @@ export function createAdminRouter(
         location_id?: string;
       };
 
-      if (location_id) {
-        const facilityCheck = verifyFacilityAccess(db, authContext, location_id);
-        if (!facilityCheck.ok) {
-          return res.status(facilityCheck.status).json({
-            error: facilityCheck.error,
-            code: facilityCheck.code,
-          });
-        }
-      }
-
-      const id = crypto.randomUUID();
       const normalizedEmail = email.trim().toLowerCase();
       const auditCtx = extractRequestAuditContext(req);
 
       try {
-        db.transaction(() => {
-          db.prepare(
-            "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
-          ).run(
-            id,
-            authContext.organizationId,
-            normalizedEmail,
-            firstName ?? null,
-            lastName ?? null,
-            "Active"
+        if (location_id) {
+          const facilityCheck = await verifyFacilityAccessWithStore(
+            tenantStore,
+            authContext,
+            location_id
           );
-
-          if (role_id && location_id) {
-            db.prepare(
-              "INSERT INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-            ).run(id, role_id, location_id, authContext.organizationId);
+          if (!facilityCheck.ok) {
+            return res.status(facilityCheck.status ?? 403).json({
+              error: facilityCheck.error,
+              code: facilityCheck.code,
+            });
           }
-        })();
+        }
+
+        const { id } = await tenantStore.createAdminUser({
+          id: crypto.randomUUID(),
+          organizationId: authContext.organizationId,
+          email: normalizedEmail,
+          firstName: firstName ?? null,
+          lastName: lastName ?? null,
+          roleId: role_id,
+          locationId: location_id,
+        });
 
         await auditService.record({
           actorId: authContext.userId,
@@ -206,6 +207,15 @@ export function createAdminRouter(
 
         res.json({ success: true, id });
       } catch (error) {
+        if (error instanceof TenantStoreDomainError) {
+          return res.status(error.statusCode).json({ error: error.message, code: error.code });
+        }
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("POST /api/admin/users error:", error);
         res.status(500).json({ error: "Failed to create user", code: "USER_CREATE_ERROR" });
       }
@@ -217,26 +227,33 @@ export function createAdminRouter(
     guards.requireAuth,
     guards.requireTenant,
     guards.requireCapability("facility:read"),
-    (_req, res) => {
-      const authContext = getAuthContext(res);
-      if (authContext.isOrgWide) {
-        const locations = db
-          .prepare("SELECT * FROM Locations WHERE organization_id = ?")
-          .all(authContext.organizationId);
-        return res.json(locations);
-      }
+    async (_req, res) => {
+      try {
+        const authContext = getAuthContext(res);
+        if (authContext.isOrgWide) {
+          const locations = await tenantStore.listOrgFacilities(authContext.organizationId);
+          return res.json(locations);
+        }
 
-      if (authContext.facilityIds.length === 0) {
-        return res.json([]);
-      }
+        if (authContext.facilityIds.length === 0) {
+          return res.json([]);
+        }
 
-      const placeholders = authContext.facilityIds.map(() => "?").join(", ");
-      const locations = db
-        .prepare(
-          `SELECT * FROM Locations WHERE organization_id = ? AND id IN (${placeholders})`
-        )
-        .all(authContext.organizationId, ...authContext.facilityIds);
-      res.json(locations);
+        const locations = await tenantStore.listOrgFacilities(
+          authContext.organizationId,
+          authContext.facilityIds
+        );
+        res.json(locations);
+      } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
+        console.error("GET /api/admin/locations error:", error);
+        res.status(500).json({ error: "Failed to fetch locations", code: "LOCATION_LIST_ERROR" });
+      }
     }
   );
 
@@ -254,28 +271,37 @@ export function createAdminRouter(
         type?: string | null;
       };
 
-      const id = crypto.randomUUID();
       const auditCtx = extractRequestAuditContext(req);
 
       try {
-        db.prepare(
-          "INSERT INTO Locations (id, organization_id, name, address, type) VALUES (?, ?, ?, ?, ?)"
-        ).run(id, authContext.organizationId, name, address ?? null, type ?? null);
+        const created = await tenantStore.createFacility({
+          id: crypto.randomUUID(),
+          organizationId: authContext.organizationId,
+          name,
+          address: address ?? null,
+          type: type ?? null,
+        });
 
         await auditService.record({
           actorId: authContext.userId,
           organizationId: authContext.organizationId,
-          facilityId: id,
+          facilityId: created.id,
           resourceType: "facility",
-          resourceId: id,
+          resourceId: created.id,
           action: "LOCATION_CREATED",
           ipAddress: auditCtx.ipAddress,
           userAgent: auditCtx.userAgent,
           metadata: { name, address: address ?? null, type: type ?? null },
         });
 
-        res.json({ success: true, id });
+        res.json({ success: true, id: created.id });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("POST /api/admin/locations error:", error);
         res.status(500).json({ error: "Failed to create location", code: "LOCATION_CREATE_ERROR" });
       }
@@ -305,6 +331,12 @@ export function createAdminRouter(
         });
         res.json({ logs });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("GET /api/admin/audit-logs error:", error);
         res.status(500).json({ error: "Failed to fetch audit logs", code: "AUDIT_LOG_ERROR" });
       }

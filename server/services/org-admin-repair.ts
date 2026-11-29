@@ -5,6 +5,7 @@ import {
   DEFAULT_ORG_ID,
   ensureSystemRoles,
 } from "../db/sqlite.js";
+import type { TenantStore } from "../db/tenant-store.js";
 
 export const ORG_ADMIN_ROLE_IDS = ["org_admin", "admin", "super_admin"] as const;
 
@@ -293,4 +294,15 @@ export function repairOrphanedOrgAdmins(
     skippedNoEligibleOwner,
     repairedOrgs,
   };
+}
+
+/**
+ * Storage-agnostic async wrapper that runs the safe, idempotent orphaned-org-admin
+ * repair against either Postgres (via `TenantStore`) or SQLite.
+ */
+export async function repairOrphanedOrgAdminsWithStore(
+  tenantStore: TenantStore,
+  options: RepairOrphanedOrgAdminsOptions = {}
+): Promise<RepairOrphanedOrgAdminsResult> {
+  return tenantStore.repairOrphanedOrgAdmins(options);
 }
