@@ -1,7 +1,7 @@
 # Action-OS Living Progress Tracker
 
 **Last Updated:** 2026-11-28 (PST)
-**Verified Base Commit:** `main` @ `35a0c39` (PRs #39–#52 merged) + Phase 2 `INFRA-01` Postgres Auth & Tenant Persistence (pending PR merge)
+**Verified Base Commit:** `main` @ `58a91f8` (PRs #39–#53 merged) + Phase 2 `INFRA-01` Postgres Auth & Tenant Persistence (pending PR merge)
 **Status Vocabulary (`MASTER_PLAN.md` §2):** `Verified` | `Implemented, unverified` | `Partial` | `Prototype` | `Blocked` | `Queued` | `Approved future`
 
 > No arbitrary completion percentages or unverified compliance claims are tracked here. Every gate advances only on merged PRs with passing unit/integration tests and verified build evidence. Formal HIPAA/SOC 2/BAA/external penetration testing remain Phase 7 prerequisites and are **not** claimed complete.
@@ -23,10 +23,10 @@
 
 ---
 
-## 2. Current Build & Quality Snapshot (`cursor/phase2-postgres-auth-tenant-storage` off `main` @ `35a0c39`)
+## 2. Current Build & Quality Snapshot (`cursor/phase2-postgres-auth-tenant-storage` merged with `main` @ `58a91f8`)
 
 - `npm run lint` (`tsc --noEmit && eslint .`): **Pass** (exit 0; 0 errors)
-- `npm test` (`vitest run`): **Pass** (exit 0; **27 test files / 146 tests passing**, including Postgres-path & cross-instance serverless persistence tests run against an in-memory Drizzle/Postgres SQL test double because no local Postgres server is installed in the sandbox)
+- `npm test` (`vitest run`): **Pass** (exit 0; **28 test files / 158 tests passing**, including PR #53 cold-start bootstrap auth tests on SQLite and Postgres parity + cross-instance serverless persistence tests run against an in-memory Drizzle/Postgres SQL test double because no local Postgres server is installed in the sandbox)
 - `npm run build` (`vite build && tsc -p tsconfig.server.json`): **Pass** (exit 0; client + server bundles compiled cleanly with Vercel serverless export preserved)
 
 ---

@@ -7,10 +7,12 @@ import {
   type DashboardTemplateSummary,
   type UserModuleOverrideItem,
 } from "../../shared/modules.js";
+import { getServerConfig } from "../config/env.js";
 import {
   deriveCapabilitiesForRoles,
   ORG_WIDE_ROLES,
   type UserAccessRecord,
+  type VerifiedClerkIdentity,
 } from "../middleware/auth.js";
 import { repairOrphanedOrgAdmins as repairSqliteOrphanedOrgAdmins } from "../services/org-admin-repair.js";
 import {
@@ -19,6 +21,7 @@ import {
   ensureSystemRoles,
 } from "./sqlite.js";
 import {
+  isLinkedToDifferentClerkUser,
   isUserDisabled,
   normalizeUserStatus,
   parseLayoutItems,
@@ -34,6 +37,7 @@ import {
   type RepairOrgAdminOptions,
   type RepairOrgAdminResult,
   type SyncUserResult,
+  type TenantBootstrapAdminProvisionResult,
   type TenantFacilityRecord,
   type TenantHydratedUserProfile,
   type TenantInvitationRecord,
@@ -308,6 +312,185 @@ export function createSqliteTenantStore(db: Database.Database): TenantStore {
     };
   }
 
+  function ensureBootstrapAdminProvisionedSync(
+    identity: VerifiedClerkIdentity
+  ): TenantBootstrapAdminProvisionResult | null {
+    const normalizedClerkId = identity.clerkUserId.trim();
+    const normalizedEmail = identity.email?.trim().toLowerCase() ?? "";
+    const bootstrapAdmins = getServerConfig().bootstrapAdminEmails;
+
+    if (
+      !normalizedClerkId ||
+      !normalizedEmail ||
+      !identity.emailVerified ||
+      !bootstrapAdmins.includes(normalizedEmail)
+    ) {
+      return null;
+    }
+
+    return db.transaction((): TenantBootstrapAdminProvisionResult | null => {
+      ensureSystemRoles(db);
+
+      let existing = db
+        .prepare(
+          "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
+        )
+        .get(normalizedClerkId) as SqliteUserRow | undefined;
+
+      if (!existing) {
+        const emailMatch = db
+          .prepare(
+            "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE LOWER(email) = ?"
+          )
+          .get(normalizedEmail) as SqliteUserRow | undefined;
+
+        if (emailMatch) {
+          if (isLinkedToDifferentClerkUser(emailMatch.id, normalizedClerkId)) {
+            return null;
+          }
+          existing = emailMatch;
+        }
+      }
+
+      if (existing && isUserDisabled(existing.status)) {
+        return { user: mapSqliteUser(existing), bootstrapped: false, accessAdded: false };
+      }
+
+      if (!existing) {
+        db.prepare(
+          "INSERT OR IGNORE INTO Organizations (id, name, slug, status, plan_tier, subscription_status) VALUES (?, ?, ?, ?, ?, ?)"
+        ).run(
+          DEFAULT_ORG_ID,
+          "Default Organization",
+          "default",
+          "active",
+          "free_full_access",
+          "active"
+        );
+
+        const insertEntitlement = db.prepare(
+          "INSERT OR IGNORE INTO Module_Entitlements (id, organization_id, module_key, enabled, config_json) VALUES (?, ?, ?, 1, '{}')"
+        );
+        for (const moduleKey of CORE_WORKSPACE_MODULE_KEYS) {
+          insertEntitlement.run(`ent-${DEFAULT_ORG_ID}-${moduleKey}`, DEFAULT_ORG_ID, moduleKey);
+        }
+
+        let defaultLoc = db
+          .prepare(
+            "SELECT id, organization_id FROM Locations WHERE organization_id = ? ORDER BY rowid ASC LIMIT 1"
+          )
+          .get(DEFAULT_ORG_ID) as { id: string; organization_id: string } | undefined;
+
+        if (!defaultLoc) {
+          db.prepare(
+            "INSERT OR IGNORE INTO Locations (id, organization_id, name, address, type) VALUES (?, ?, ?, ?, ?)"
+          ).run("loc1", DEFAULT_ORG_ID, "Primary Facility", null, "Facility");
+          defaultLoc = db
+            .prepare(
+              "SELECT id, organization_id FROM Locations WHERE organization_id = ? ORDER BY rowid ASC LIMIT 1"
+            )
+            .get(DEFAULT_ORG_ID) as { id: string; organization_id: string } | undefined;
+        }
+
+        const targetOrgId = defaultLoc?.organization_id ?? DEFAULT_ORG_ID;
+        const targetLocId = defaultLoc?.id ?? "loc1";
+
+        const insertUserResult = db
+          .prepare(
+            "INSERT OR IGNORE INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
+          )
+          .run(
+            normalizedClerkId,
+            targetOrgId,
+            normalizedEmail,
+            identity.firstName ?? null,
+            identity.lastName ?? null,
+            "Active"
+          );
+
+        const insertAccessResult = db
+          .prepare(
+            "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
+          )
+          .run(normalizedClerkId, "admin", targetLocId, targetOrgId);
+
+        const createdUser =
+          (db
+            .prepare(
+              "SELECT id, organization_id, email, firstName, lastName, status FROM Users WHERE id = ?"
+            )
+            .get(normalizedClerkId) as SqliteUserRow | undefined) ?? {
+            id: normalizedClerkId,
+            organization_id: targetOrgId,
+            email: normalizedEmail,
+            firstName: identity.firstName ?? null,
+            lastName: identity.lastName ?? null,
+            status: "Active",
+          };
+
+        return {
+          user: mapSqliteUser(createdUser),
+          bootstrapped: insertUserResult.changes > 0,
+          accessAdded: insertAccessResult.changes > 0,
+        };
+      }
+
+      const orgId = existing.organization_id ?? DEFAULT_ORG_ID;
+      const existingEntCount = db
+        .prepare("SELECT COUNT(*) as count FROM Module_Entitlements WHERE organization_id = ?")
+        .get(orgId) as { count: number };
+      if (existingEntCount.count === 0) {
+        const insertEntitlement = db.prepare(
+          "INSERT OR IGNORE INTO Module_Entitlements (id, organization_id, module_key, enabled, config_json) VALUES (?, ?, ?, 1, '{}')"
+        );
+        for (const moduleKey of CORE_WORKSPACE_MODULE_KEYS) {
+          insertEntitlement.run(`ent-${orgId}-${moduleKey}`, orgId, moduleKey);
+        }
+      }
+
+      const hasValidAdmin = db
+        .prepare(
+          `
+          SELECT COUNT(*) as count
+          FROM User_Access ua
+          JOIN Roles r ON ua.role_id = r.id
+          JOIN Locations l ON ua.location_id = l.id
+          WHERE ua.user_id = ?
+            AND ua.role_id IN ('admin', 'org_admin', 'super_admin')
+        `
+        )
+        .get(existing.id) as { count: number };
+
+      let accessAdded = false;
+      if (hasValidAdmin.count === 0) {
+        let defaultLoc = db
+          .prepare("SELECT id FROM Locations WHERE organization_id = ? ORDER BY rowid ASC LIMIT 1")
+          .get(orgId) as { id: string } | undefined;
+
+        if (!defaultLoc) {
+          const fallbackLocId = orgId === DEFAULT_ORG_ID ? "loc1" : `loc-${orgId.slice(0, 8)}`;
+          db.prepare(
+            "INSERT OR IGNORE INTO Locations (id, organization_id, name, address, type) VALUES (?, ?, ?, ?, ?)"
+          ).run(fallbackLocId, orgId, "Primary Facility", null, "Facility");
+          defaultLoc = db
+            .prepare("SELECT id FROM Locations WHERE organization_id = ? ORDER BY rowid ASC LIMIT 1")
+            .get(orgId) as { id: string } | undefined;
+        }
+
+        if (defaultLoc) {
+          const insertRes = db
+            .prepare(
+              "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
+            )
+            .run(existing.id, "admin", defaultLoc.id, orgId);
+          accessAdded = insertRes.changes > 0;
+        }
+      }
+
+      return { user: mapSqliteUser(existing), bootstrapped: false, accessAdded };
+    })();
+  }
+
   return {
     backend: "sqlite",
 
@@ -335,6 +518,21 @@ export function createSqliteTenantStore(db: Database.Database): TenantStore {
       }
 
       return row ? mapSqliteUser(row) : null;
+    },
+
+    async hasUnlinkedPlaceholderUsers(): Promise<boolean> {
+      const row = db
+        .prepare(
+          "SELECT 1 as found FROM Users WHERE id NOT LIKE 'user_%' OR id LIKE '%placeholder%' LIMIT 1"
+        )
+        .get() as { found: number } | undefined;
+      return Boolean(row?.found);
+    },
+
+    async ensureBootstrapAdminProvisioned(
+      identity: VerifiedClerkIdentity
+    ): Promise<TenantBootstrapAdminProvisionResult | null> {
+      return ensureBootstrapAdminProvisionedSync(identity);
     },
 
     async getUserById(userId: string): Promise<TenantUserRecord | null> {
@@ -431,40 +629,27 @@ export function createSqliteTenantStore(db: Database.Database): TenantStore {
       }
 
       let bootstrapped = false;
+      let resolvedUser: TenantUserRecord;
 
       if (!userRow) {
         if (isBootstrapAdmin) {
-          const defaultLoc = db
-            .prepare("SELECT id, organization_id FROM Locations WHERE organization_id = ? LIMIT 1")
-            .get(DEFAULT_ORG_ID) as { id: string; organization_id: string } | undefined;
-          const targetOrgId = defaultLoc?.organization_id ?? DEFAULT_ORG_ID;
-          const targetLocId = defaultLoc?.id ?? "loc1";
-
-          db.transaction(() => {
-            ensureSystemRoles(db);
-            db.prepare(
-              "INSERT OR IGNORE INTO Organizations (id, name, slug, status) VALUES (?, ?, ?, ?)"
-            ).run(targetOrgId, "Default Organization", "default", "active");
-            db.prepare(
-              "INSERT OR IGNORE INTO Locations (id, organization_id, name, type) VALUES (?, ?, ?, ?)"
-            ).run(targetLocId, targetOrgId, "Main Shelter", "Shelter");
-            db.prepare(
-              "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
-            ).run(clerkId, targetOrgId, normalizedEmail, firstName, lastName, "Active");
-            db.prepare(
-              "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-            ).run(clerkId, "admin", targetLocId, targetOrgId);
-          })();
-
-          userRow = {
-            id: clerkId,
-            organization_id: targetOrgId,
-            email: normalizedEmail,
-            firstName,
-            lastName,
-            status: "Active",
-          };
-          bootstrapped = true;
+          const bootstrapResult = ensureBootstrapAdminProvisionedSync(identity);
+          if (!bootstrapResult) {
+            return {
+              status: "not_provisioned",
+              needsOnboarding: true,
+              error:
+                "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
+            };
+          }
+          if (isUserDisabled(bootstrapResult.user.status)) {
+            return {
+              status: "disabled",
+              error: "This account has been disabled. Please contact your administrator.",
+            };
+          }
+          resolvedUser = bootstrapResult.user;
+          bootstrapped = bootstrapResult.bootstrapped;
         } else {
           return {
             status: "not_provisioned",
@@ -482,9 +667,7 @@ export function createSqliteTenantStore(db: Database.Database): TenantStore {
         }
 
         if (userRow.id !== clerkId) {
-          const isAlreadyLinkedToOtherClerkUser =
-            userRow.id.startsWith("user_") && !userRow.id.includes("placeholder");
-          if (isAlreadyLinkedToOtherClerkUser || !identity.emailVerified) {
+          if (isLinkedToDifferentClerkUser(userRow.id, clerkId) || !identity.emailVerified) {
             return {
               status: "not_provisioned",
               needsOnboarding: false,
@@ -512,7 +695,7 @@ export function createSqliteTenantStore(db: Database.Database): TenantStore {
             db.prepare("DELETE FROM User_Access WHERE user_id = ?").run(oldId);
             db.prepare("DELETE FROM Users WHERE id = ?").run(oldId);
             db.prepare(
-              "INSERT INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
+              "INSERT OR IGNORE INTO Users (id, organization_id, email, firstName, lastName, status) VALUES (?, ?, ?, ?, ?, ?)"
             ).run(
               clerkId,
               orgId,
@@ -544,25 +727,17 @@ export function createSqliteTenantStore(db: Database.Database): TenantStore {
           };
         }
 
+        resolvedUser = mapSqliteUser(userRow);
+
         if (isBootstrapAdmin) {
-          const hasAdmin = db
-            .prepare(
-              "SELECT COUNT(*) as count FROM User_Access WHERE user_id = ? AND role_id IN ('admin', 'org_admin', 'super_admin')"
-            )
-            .get(userRow.id) as { count: number };
-          if (hasAdmin.count === 0) {
-            const orgId = userRow.organization_id ?? DEFAULT_ORG_ID;
-            const defaultLoc = db
-              .prepare("SELECT id FROM Locations WHERE organization_id = ? LIMIT 1")
-              .get(orgId) as { id: string } | undefined;
-            db.prepare(
-              "INSERT OR IGNORE INTO User_Access (user_id, role_id, location_id, organization_id) VALUES (?, ?, ?, ?)"
-            ).run(userRow.id, "admin", defaultLoc?.id ?? "loc1", orgId);
+          const repaired = ensureBootstrapAdminProvisionedSync(identity);
+          if (repaired) {
+            resolvedUser = repaired.user;
           }
         }
       }
 
-      const mappedUser = mapSqliteUser(userRow);
+      const mappedUser = resolvedUser;
       const { profile, access } = hydrateUserProfileSync(mappedUser, clerkId);
 
       if (access.length === 0 && !isBootstrapAdmin) {

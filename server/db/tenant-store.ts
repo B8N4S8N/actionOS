@@ -144,6 +144,12 @@ export interface TenantHydratedUserProfile {
   entitlements: string[];
 }
 
+export interface TenantBootstrapAdminProvisionResult {
+  user: TenantUserRecord;
+  bootstrapped: boolean;
+  accessAdded: boolean;
+}
+
 export type SyncUserResult =
   | {
       status: "ok";
@@ -326,6 +332,10 @@ export interface TenantStore {
     clerkUserId: string,
     verifiedEmail?: string | null
   ): Promise<TenantUserRecord | null>;
+  hasUnlinkedPlaceholderUsers(): Promise<boolean>;
+  ensureBootstrapAdminProvisioned(
+    identity: VerifiedClerkIdentity
+  ): Promise<TenantBootstrapAdminProvisionResult | null>;
   getUserById(userId: string): Promise<TenantUserRecord | null>;
   listUserAccess(
     userId: string,
@@ -510,6 +520,20 @@ export function normalizeUserStatus(status: string | null | undefined): string {
 
 export function isUserDisabled(status: string | null | undefined): boolean {
   return (status ?? "").trim().toLowerCase() === "disabled";
+}
+
+export function isLinkedToDifferentClerkUser(
+  existingClerkOrUserId: string | null | undefined,
+  clerkUserId: string
+): boolean {
+  const existing = (existingClerkOrUserId ?? "").trim();
+  const target = clerkUserId.trim();
+  return (
+    existing.length > 0 &&
+    existing !== target &&
+    existing.startsWith("user_") &&
+    !existing.includes("placeholder")
+  );
 }
 
 export function parseLayoutItems(raw: unknown): DashboardLayoutItem[] {

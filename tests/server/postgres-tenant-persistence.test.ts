@@ -1,20 +1,26 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { createApp } from "../../server/app.js";
 import { DatabaseUnavailableError } from "../../server/db/postgres.js";
 import {
+  auditLogs,
+  facilities,
   facilityAssignments,
   membershipRoles,
   organizationMemberships,
+  organizations,
   roleDefinitions,
   users,
 } from "../../server/db/schema.js";
+import { DEFAULT_POSTGRES_ORG_ID } from "../../server/db/tenant-store.js";
+import type { ClerkProfileResolver, VerifiedClerkIdentity } from "../../server/middleware/auth.js";
 import { repairOrphanedOrgAdminsWithStore } from "../../server/services/org-admin-repair.js";
 import { createInMemoryPostgresHarness } from "../helpers/in-memory-postgres.js";
+import { createTokenAuthVerifier } from "../helpers/test-auth.js";
 
 function createTestAuthenticator() {
   return async (req: { headers: Record<string, string | string[] | undefined> }) => {
@@ -602,5 +608,412 @@ describe("Shared Postgres auth & tenant persistence (INFRA-01, DEC-05)", () => {
       .set("x-test-user", founderHeader);
     expect(phase3Res.status).toBe(503);
     expect(phase3Res.body.code).toBe("STORAGE_NOT_MIGRATED");
+  });
+});
+
+function createJwtOnlyVerifier(tokenToClerkId: Record<string, string>) {
+  const identities: Record<string, VerifiedClerkIdentity> = {};
+  for (const [token, clerkUserId] of Object.entries(tokenToClerkId)) {
+    identities[token] = {
+      clerkUserId,
+      email: null,
+      emailVerified: false,
+      firstName: null,
+      lastName: null,
+    };
+  }
+  return createTokenAuthVerifier(identities);
+}
+
+describe("Shared Postgres cold-start bootstrap auth & PR #53 parity", () => {
+  const cleanups: Array<() => void> = [];
+  const origBootstrap = process.env.BOOTSTRAP_ADMIN_EMAILS;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    while (cleanups.length > 0) {
+      cleanups.pop()?.();
+    }
+    if (origBootstrap === undefined) {
+      delete process.env.BOOTSTRAP_ADMIN_EMAILS;
+    } else {
+      process.env.BOOTSTRAP_ADMIN_EMAILS = origBootstrap;
+    }
+  });
+
+  it("hydrates a verified BOOTSTRAP_ADMIN_EMAILS admin on cold Postgres across parallel requests with deduplicated profile lookup and seeds core entitlements", async () => {
+    process.env.BOOTSTRAP_ADMIN_EMAILS = "founder@actionos.org";
+    const harness = createInMemoryPostgresHarness();
+    cleanups.push(harness.close);
+
+    const profileResolver = vi.fn<ClerkProfileResolver>(async (clerkUserId) => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return {
+        clerkUserId,
+        email: "founder@actionos.org",
+        emailVerified: true,
+        firstName: "Ryan",
+        lastName: "Founder",
+      };
+    });
+
+    const app = await createApp({
+      databaseUrl: "postgres://test:test@127.0.0.1:5432/actionos_test",
+      postgresDb: harness.pgDb,
+      authVerifier: createJwtOnlyVerifier({ "founder-tok": "user_pg_founder" }),
+      profileResolver,
+    });
+
+    expect(app.locals.storageBackend).toBe("postgres");
+    expect(app.locals.db).toBeNull();
+
+    const initialUsers = await harness.pgDb.select({ id: users.id }).from(users);
+    expect(initialUsers).toHaveLength(0);
+
+    const [dashRes, userDataRes, adminUsersRes, adminLocsRes] = await Promise.all([
+      request(app)
+        .get("/api/dashboard/config")
+        .set("Authorization", "Bearer founder-tok")
+        .set("X-Organization-Id", DEFAULT_POSTGRES_ORG_ID),
+      request(app)
+        .get("/api/auth/user-data")
+        .set("Authorization", "Bearer founder-tok")
+        .set("X-Organization-Id", DEFAULT_POSTGRES_ORG_ID),
+      request(app)
+        .get("/api/admin/users")
+        .set("Authorization", "Bearer founder-tok")
+        .set("X-Organization-Id", DEFAULT_POSTGRES_ORG_ID),
+      request(app)
+        .get("/api/admin/locations")
+        .set("Authorization", "Bearer founder-tok")
+        .set("X-Organization-Id", DEFAULT_POSTGRES_ORG_ID),
+    ]);
+
+    expect(dashRes.status).toBe(200);
+    expect(dashRes.body.authorizedModules).toHaveLength(8);
+    expect(userDataRes.status).toBe(200);
+    expect(userDataRes.body.organization_id).toBe(DEFAULT_POSTGRES_ORG_ID);
+    expect(userDataRes.body.roles).toContain("admin");
+    expect(adminUsersRes.status).toBe(200);
+    expect(adminLocsRes.status).toBe(200);
+
+    // Concurrent cold-start requests must deduplicate into a single Clerk profile lookup
+    expect(profileResolver).toHaveBeenCalledTimes(1);
+    expect(profileResolver).toHaveBeenCalledWith("user_pg_founder");
+
+    // Audit log records BOOTSTRAP_ADMIN_PROVISIONED in Postgres
+    const auditRows = await harness.pgDb
+      .select({
+        action: auditLogs.action,
+        organizationId: auditLogs.organizationId,
+      })
+      .from(auditLogs)
+      .where(eq(auditLogs.action, "BOOTSTRAP_ADMIN_PROVISIONED"));
+    expect(auditRows.length).toBeGreaterThanOrEqual(1);
+    expect(auditRows[0]?.organizationId).toBe(DEFAULT_POSTGRES_ORG_ID);
+
+    // Warm requests & Phase 3 operational stub succeed with zero extra Clerk profile lookups
+    const warmRes = await request(app)
+      .get("/api/invitations")
+      .set("Authorization", "Bearer founder-tok")
+      .set("X-Organization-Id", DEFAULT_POSTGRES_ORG_ID);
+    expect(warmRes.status).toBe(200);
+
+    const phase3Res = await request(app)
+      .get("/api/clients")
+      .set("Authorization", "Bearer founder-tok")
+      .set("X-Organization-Id", DEFAULT_POSTGRES_ORG_ID);
+    expect(phase3Res.status).toBe(503);
+    expect(phase3Res.body.code).toBe("STORAGE_NOT_MIGRATED");
+
+    expect(profileResolver).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays strictly fail-closed on cold Postgres for unauthenticated, non-bootstrap, unverified, disabled, cross-tenant, and email-hijack requests", async () => {
+    process.env.BOOTSTRAP_ADMIN_EMAILS = "founder@actionos.org,disabled-admin@actionos.org";
+    const harness = createInMemoryPostgresHarness();
+    cleanups.push(harness.close);
+
+    const profileMap: Record<string, VerifiedClerkIdentity> = {
+      user_pg_stranger: {
+        clerkUserId: "user_pg_stranger",
+        email: "stranger@example.org",
+        emailVerified: true,
+        firstName: "Random",
+        lastName: "User",
+      },
+      user_pg_unverified: {
+        clerkUserId: "user_pg_unverified",
+        email: "founder@actionos.org",
+        emailVerified: false,
+        firstName: "Spoof",
+        lastName: "Attempt",
+      },
+      user_pg_disabled: {
+        clerkUserId: "user_pg_disabled",
+        email: "disabled-admin@actionos.org",
+        emailVerified: true,
+        firstName: "Disabled",
+        lastName: "Admin",
+      },
+      user_pg_founder: {
+        clerkUserId: "user_pg_founder",
+        email: "founder@actionos.org",
+        emailVerified: true,
+        firstName: "Real",
+        lastName: "Founder",
+      },
+      user_pg_hijack: {
+        clerkUserId: "user_pg_hijack",
+        email: "founder@actionos.org",
+        emailVerified: true,
+        firstName: "Other",
+        lastName: "ClerkAccount",
+      },
+    };
+
+    const app = await createApp({
+      databaseUrl: "postgres://test:test@127.0.0.1:5432/actionos_test",
+      postgresDb: harness.pgDb,
+      authVerifier: createJwtOnlyVerifier({
+        "stranger-tok": "user_pg_stranger",
+        "unverified-tok": "user_pg_unverified",
+        "disabled-tok": "user_pg_disabled",
+        "founder-tok": "user_pg_founder",
+        "hijack-tok": "user_pg_hijack",
+      }),
+      profileResolver: async (clerkUserId) => profileMap[clerkUserId] ?? null,
+    });
+
+    // Seed disabled bootstrap admin row in Postgres
+    await harness.pgDb.insert(users).values({
+      clerkUserId: "user_pg_disabled",
+      email: "disabled-admin@actionos.org",
+      firstName: "Disabled",
+      lastName: "Admin",
+      status: "Disabled",
+    });
+
+    // 1. Unauthenticated -> 401
+    const unauthRes = await request(app).get("/api/dashboard/config");
+    expect(unauthRes.status).toBe(401);
+    expect(unauthRes.body.code).toBe("UNAUTHENTICATED");
+
+    // 2. Non-bootstrap stranger -> 403 ACCESS_NOT_PROVISIONED + needsOnboarding
+    const strangerRes = await request(app)
+      .get("/api/dashboard/config")
+      .set("Authorization", "Bearer stranger-tok");
+    expect(strangerRes.status).toBe(403);
+    expect(strangerRes.body.code).toBe("ACCESS_NOT_PROVISIONED");
+    expect(strangerRes.body.needsOnboarding).toBe(true);
+
+    // 3. Unverified email matching BOOTSTRAP_ADMIN_EMAILS -> 403 ACCESS_NOT_PROVISIONED
+    const unverifiedRes = await request(app)
+      .get("/api/dashboard/config")
+      .set("Authorization", "Bearer unverified-tok");
+    expect(unverifiedRes.status).toBe(403);
+    expect(unverifiedRes.body.code).toBe("ACCESS_NOT_PROVISIONED");
+    expect(unverifiedRes.body.needsOnboarding).toBe(true);
+
+    // 4. Disabled bootstrap admin -> 403 ACCOUNT_DISABLED (never re-enabled)
+    const disabledRes = await request(app)
+      .get("/api/dashboard/config")
+      .set("Authorization", "Bearer disabled-tok");
+    expect(disabledRes.status).toBe(403);
+    expect(disabledRes.body.code).toBe("ACCOUNT_DISABLED");
+
+    // 5. Real verified founder hydrates cleanly, but cross-tenant header is rejected
+    const crossOrgRes = await request(app)
+      .get("/api/dashboard/config")
+      .set("Authorization", "Bearer founder-tok")
+      .set("X-Organization-Id", "00000000-0000-4000-8000-000000000099");
+    expect(crossOrgRes.status).toBe(403);
+    expect(crossOrgRes.body.code).toBe("FORBIDDEN_TENANT");
+
+    // 6. Different real Clerk user claiming founder's email cannot hijack the account
+    const hijackRes = await request(app)
+      .get("/api/dashboard/config")
+      .set("Authorization", "Bearer hijack-tok");
+    expect(hijackRes.status).toBe(403);
+    expect(hijackRes.body.code).toBe("ACCESS_NOT_PROVISIONED");
+  });
+
+  it("returns 502 AUTH_PROVIDER_ERROR if lazy Clerk profile lookup fails on cold Postgres miss", async () => {
+    process.env.BOOTSTRAP_ADMIN_EMAILS = "founder@actionos.org";
+    const harness = createInMemoryPostgresHarness();
+    cleanups.push(harness.close);
+
+    const app = await createApp({
+      databaseUrl: "postgres://test:test@127.0.0.1:5432/actionos_test",
+      postgresDb: harness.pgDb,
+      authVerifier: createJwtOnlyVerifier({ "founder-tok": "user_pg_founder" }),
+      profileResolver: async () => {
+        throw new Error("Clerk API timeout");
+      },
+    });
+
+    const res = await request(app)
+      .get("/api/dashboard/config")
+      .set("Authorization", "Bearer founder-tok");
+    expect(res.status).toBe(502);
+    expect(res.body.code).toBe("AUTH_PROVIDER_ERROR");
+  });
+
+  it("resolves a pre-provisioned placeholder user in Postgres via verified email on non-sync routes", async () => {
+    delete process.env.BOOTSTRAP_ADMIN_EMAILS;
+    const harness = createInMemoryPostgresHarness();
+    cleanups.push(harness.close);
+
+    const orgId = "11111111-1111-4111-8111-111111111111";
+    const facilityId = "22222222-2222-4222-8222-222222222222";
+    const placeholderUserId = "33333333-3333-4333-8333-333333333333";
+    const membershipId = "44444444-4444-4444-8444-444444444444";
+
+    const [caseManagerRole] = await harness.pgDb
+      .select({ id: roleDefinitions.id })
+      .from(roleDefinitions)
+      .where(eq(roleDefinitions.key, "case_manager"))
+      .limit(1);
+    expect(caseManagerRole).toBeDefined();
+
+    await harness.pgDb.insert(organizations).values({
+      id: orgId,
+      name: "Harbor Shelter",
+      slug: "harbor-shelter",
+      status: "active",
+      planTier: "free_full_access",
+      subscriptionStatus: "active",
+      timezone: "UTC",
+    });
+    await harness.pgDb.insert(facilities).values({
+      id: facilityId,
+      organizationId: orgId,
+      name: "Harbor Main",
+      facilityType: "Shelter",
+      status: "active",
+    });
+    await harness.pgDb.insert(users).values({
+      id: placeholderUserId,
+      clerkUserId: null,
+      email: "case.worker@harbor.org",
+      firstName: "Sam",
+      lastName: "Worker",
+      status: "Active",
+    });
+    await harness.pgDb.insert(organizationMemberships).values({
+      id: membershipId,
+      organizationId: orgId,
+      userId: placeholderUserId,
+      roleId: caseManagerRole.id,
+      status: "active",
+    });
+    await harness.pgDb.insert(membershipRoles).values({
+      organizationId: orgId,
+      membershipId,
+      roleId: caseManagerRole.id,
+    });
+    await harness.pgDb.insert(facilityAssignments).values({
+      organizationId: orgId,
+      membershipId,
+      facilityId,
+      roleId: caseManagerRole.id,
+      isPrimary: true,
+    });
+
+    const app = await createApp({
+      databaseUrl: "postgres://test:test@127.0.0.1:5432/actionos_test",
+      postgresDb: harness.pgDb,
+      authVerifier: createJwtOnlyVerifier({ "staff-tok": "user_pg_staff_new" }),
+      profileResolver: async (clerkUserId) => ({
+        clerkUserId,
+        email: "case.worker@harbor.org",
+        emailVerified: true,
+        firstName: "Sam",
+        lastName: "Worker",
+      }),
+    });
+
+    const res = await request(app)
+      .get("/api/auth/user-data")
+      .set("Authorization", "Bearer staff-tok")
+      .set("X-Organization-Id", orgId);
+
+    expect(res.status).toBe(200);
+    expect(res.body.organization_id).toBe(orgId);
+    expect(res.body.roles).toContain("case_manager");
+  });
+
+  it("handles concurrent POST /api/auth/sync safely on empty Postgres and seeds all 8 core modules", async () => {
+    process.env.BOOTSTRAP_ADMIN_EMAILS = "founder@actionos.org";
+    const harness = createInMemoryPostgresHarness();
+    cleanups.push(harness.close);
+
+    const app = await createApp({
+      databaseUrl: "postgres://test:test@127.0.0.1:5432/actionos_test",
+      postgresDb: harness.pgDb,
+      authVerifier: createTokenAuthVerifier({
+        "founder-sync-tok": {
+          clerkUserId: "user_pg_founder_concurrent",
+          email: "founder@actionos.org",
+          emailVerified: true,
+          firstName: "Ryan",
+          lastName: "Founder",
+        },
+      }),
+    });
+
+    const [sync1, sync2] = await Promise.all([
+      request(app)
+        .post("/api/auth/sync")
+        .set("Authorization", "Bearer founder-sync-tok")
+        .send({}),
+      request(app)
+        .post("/api/auth/sync")
+        .set("Authorization", "Bearer founder-sync-tok")
+        .send({}),
+    ]);
+
+    expect(sync1.status).toBe(200);
+    expect(sync2.status).toBe(200);
+
+    const storedUsers = await harness.pgDb
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.clerkUserId, "user_pg_founder_concurrent"));
+    expect(storedUsers).toHaveLength(1);
+
+    const dashRes = await request(app)
+      .get("/api/dashboard/config")
+      .set("Authorization", "Bearer founder-sync-tok")
+      .set("X-Organization-Id", DEFAULT_POSTGRES_ORG_ID);
+    expect(dashRes.status).toBe(200);
+    expect(dashRes.body.authorizedModules).toHaveLength(8);
+  });
+
+  it("returns 503 DATABASE_UNREACHABLE instead of falling back to SQLite if Postgres drops during cold requireTenant", async () => {
+    process.env.BOOTSTRAP_ADMIN_EMAILS = "founder@actionos.org";
+    const harness = createInMemoryPostgresHarness();
+    cleanups.push(harness.close);
+
+    const app = await createApp({
+      databaseUrl: "postgres://test:test@127.0.0.1:5432/actionos_test",
+      postgresDb: harness.pgDb,
+      authVerifier: createJwtOnlyVerifier({ "founder-tok": "user_pg_founder" }),
+      profileResolver: async (clerkUserId) => ({
+        clerkUserId,
+        email: "founder@actionos.org",
+        emailVerified: true,
+        firstName: "Ryan",
+        lastName: "Founder",
+      }),
+    });
+
+    harness.pool.setUnreachable(true);
+
+    const res = await request(app)
+      .get("/api/dashboard/config")
+      .set("Authorization", "Bearer founder-tok");
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe("DATABASE_UNREACHABLE");
   });
 });

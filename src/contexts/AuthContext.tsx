@@ -76,13 +76,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const syncVersionRef = useRef(0);
+  const getTokenRef = useRef(getToken);
+  getTokenRef.current = getToken;
 
   useEffect(() => {
-    setAuthTokenProvider(() => getToken());
+    setAuthTokenProvider(() => getTokenRef.current());
     return () => {
       setAuthTokenProvider(null);
     };
-  }, [getToken]);
+  }, []);
 
   const applySyncedUser = useCallback((payload: SyncedUserPayload) => {
     syncVersionRef.current += 1;

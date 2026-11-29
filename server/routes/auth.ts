@@ -16,6 +16,7 @@ import {
   getVerifiedIdentity,
   ORG_WIDE_ROLES,
   type AuthGuards,
+  type DbUserRow,
   type UserAccessRecord,
 } from "../middleware/auth.js";
 import type { RateLimiters } from "../middleware/rate-limit.js";
@@ -26,15 +27,6 @@ import { authSyncBodySchema } from "../validation/schemas.js";
 
 export type OrganizationSummary = TenantOrganizationSummary;
 export type HydratedUserProfile = TenantHydratedUserProfile;
-
-interface DbUserRow {
-  id: string;
-  organization_id: string | null;
-  email: string;
-  firstName: string | null;
-  lastName: string | null;
-  status: string;
-}
 
 function resolveTenantStore(storeOrDb: TenantStore | Database.Database): TenantStore {
   if (

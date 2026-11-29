@@ -7,10 +7,12 @@ import {
   type DashboardTemplateSummary,
   type UserModuleOverrideItem,
 } from "../../shared/modules.js";
+import { getServerConfig } from "../config/env.js";
 import {
   deriveCapabilitiesForRoles,
   ORG_WIDE_ROLES,
   type UserAccessRecord,
+  type VerifiedClerkIdentity,
 } from "../middleware/auth.js";
 import {
   isValidUuid,
@@ -42,6 +44,7 @@ import {
   CANONICAL_SYSTEM_ROLES,
   DEFAULT_POSTGRES_FACILITY_ID,
   DEFAULT_POSTGRES_ORG_ID,
+  isLinkedToDifferentClerkUser,
   isUserDisabled,
   normalizeUserStatus,
   parseLayoutItems,
@@ -58,6 +61,7 @@ import {
   type RepairOrgAdminOptions,
   type RepairOrgAdminResult,
   type SyncUserResult,
+  type TenantBootstrapAdminProvisionResult,
   type TenantFacilityRecord,
   type TenantHydratedUserProfile,
   type TenantInvitationRecord,
@@ -590,9 +594,11 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
   async function ensureBootstrapAdminWorkspace(
     userId: string,
     existingOrgId?: string | null
-  ): Promise<string> {
+  ): Promise<{ organizationId: string; accessAdded: boolean }> {
     const targetOrgId =
       existingOrgId && isValidUuid(existingOrgId) ? existingOrgId : DEFAULT_POSTGRES_ORG_ID;
+
+    let accessAdded = false;
 
     await withTenantContext(
       targetOrgId,
@@ -612,7 +618,10 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
             .values({
               id: targetOrgId,
               name: "Default Organization",
-              slug: targetOrgId === DEFAULT_POSTGRES_ORG_ID ? "default" : `org-${targetOrgId.slice(0, 8)}`,
+              slug:
+                targetOrgId === DEFAULT_POSTGRES_ORG_ID
+                  ? "default"
+                  : `org-${targetOrgId.slice(0, 8)}`,
               status: "active",
               planTier: "free_full_access",
               subscriptionStatus: "active",
@@ -622,12 +631,56 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
             .onConflictDoNothing();
         }
 
-        const existingFacilities = await exec
+        const existingEnts = await exec
+          .select({ id: moduleEntitlements.id })
+          .from(moduleEntitlements)
+          .where(eq(moduleEntitlements.organizationId, targetOrgId))
+          .limit(1);
+
+        if (existingEnts.length === 0) {
+          for (const moduleKey of CORE_WORKSPACE_MODULE_KEYS) {
+            await exec
+              .insert(moduleEntitlements)
+              .values({
+                organizationId: targetOrgId,
+                moduleKey,
+                enabled: true,
+                configJson: {},
+                grantedBy: userId,
+              })
+              .onConflictDoNothing();
+          }
+        }
+
+        let existingFacilities = await exec
           .select({ id: facilities.id })
           .from(facilities)
           .where(eq(facilities.organizationId, targetOrgId))
           .orderBy(asc(facilities.createdAt))
           .limit(1);
+
+        if (!existingFacilities[0]) {
+          const candidateFacilityId =
+            targetOrgId === DEFAULT_POSTGRES_ORG_ID
+              ? DEFAULT_POSTGRES_FACILITY_ID
+              : crypto.randomUUID();
+          await exec
+            .insert(facilities)
+            .values({
+              id: candidateFacilityId,
+              organizationId: targetOrgId,
+              name: "Primary Facility",
+              facilityType: "Facility",
+              status: "active",
+            })
+            .onConflictDoNothing();
+          existingFacilities = await exec
+            .select({ id: facilities.id })
+            .from(facilities)
+            .where(eq(facilities.organizationId, targetOrgId))
+            .orderBy(asc(facilities.createdAt))
+            .limit(1);
+        }
 
         const facilityId =
           existingFacilities[0]?.id ??
@@ -635,21 +688,12 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
             ? DEFAULT_POSTGRES_FACILITY_ID
             : crypto.randomUUID());
 
-        if (!existingFacilities[0]) {
-          await exec
-            .insert(facilities)
-            .values({
-              id: facilityId,
-              organizationId: targetOrgId,
-              name: "Main Shelter",
-              facilityType: "Shelter",
-              status: "active",
-            })
-            .onConflictDoNothing();
-        }
-
-        const existingMembership = await exec
-          .select({ id: organizationMemberships.id })
+        let existingMembership = await exec
+          .select({
+            id: organizationMemberships.id,
+            roleId: organizationMemberships.roleId,
+            status: organizationMemberships.status,
+          })
           .from(organizationMemberships)
           .where(
             and(
@@ -659,32 +703,57 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
           )
           .limit(1);
 
-        const membershipId = existingMembership[0]?.id ?? crypto.randomUUID();
         if (!existingMembership[0]) {
-          await exec.insert(organizationMemberships).values({
-            id: membershipId,
-            organizationId: targetOrgId,
-            userId,
-            roleId: adminRole.id,
-            status: "active",
-          });
-        } else {
+          await exec
+            .insert(organizationMemberships)
+            .values({
+              id: crypto.randomUUID(),
+              organizationId: targetOrgId,
+              userId,
+              roleId: adminRole.id,
+              status: "active",
+            })
+            .onConflictDoNothing();
+          existingMembership = await exec
+            .select({
+              id: organizationMemberships.id,
+              roleId: organizationMemberships.roleId,
+              status: organizationMemberships.status,
+            })
+            .from(organizationMemberships)
+            .where(
+              and(
+                eq(organizationMemberships.organizationId, targetOrgId),
+                eq(organizationMemberships.userId, userId)
+              )
+            )
+            .limit(1);
+        } else if (
+          existingMembership[0].roleId !== adminRole.id ||
+          existingMembership[0].status !== "active"
+        ) {
           await exec
             .update(organizationMemberships)
             .set({ roleId: adminRole.id, status: "active", updatedAt: new Date() })
-            .where(eq(organizationMemberships.id, membershipId));
+            .where(eq(organizationMemberships.id, existingMembership[0].id));
         }
 
-        await exec
+        const membershipId = existingMembership[0]?.id;
+        if (!membershipId) {
+          throw new Error("Failed to resolve organization membership for bootstrap admin.");
+        }
+
+        const insertedRole = await exec
           .insert(membershipRoles)
           .values({
             organizationId: targetOrgId,
             membershipId,
             roleId: adminRole.id,
           })
-          .onConflictDoNothing();
+          .onConflictDoNothing()
+          .returning({ membershipId: membershipRoles.membershipId });
 
-        await exec
+        const insertedAssignment = await exec
           .insert(facilityAssignments)
           .values({
             organizationId: targetOrgId,
@@ -693,12 +762,113 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
             roleId: adminRole.id,
             isPrimary: true,
           })
-          .onConflictDoNothing();
+          .onConflictDoNothing()
+          .returning({ id: facilityAssignments.id });
+
+        accessAdded = insertedRole.length > 0 || insertedAssignment.length > 0;
       },
       asTenantCapable(pgDb)
     );
 
-    return targetOrgId;
+    return { organizationId: targetOrgId, accessAdded };
+  }
+
+  async function ensureBootstrapAdminProvisionedInternal(
+    identity: VerifiedClerkIdentity
+  ): Promise<TenantBootstrapAdminProvisionResult | null> {
+    const normalizedClerkId = identity.clerkUserId.trim();
+    const normalizedEmail = identity.email?.trim().toLowerCase() ?? "";
+    const bootstrapAdmins = getServerConfig().bootstrapAdminEmails;
+
+    if (
+      !normalizedClerkId ||
+      !normalizedEmail ||
+      !identity.emailVerified ||
+      !bootstrapAdmins.includes(normalizedEmail)
+    ) {
+      return null;
+    }
+
+    let existing = await findRawUserByIdentity(normalizedClerkId, null);
+    if (!existing) {
+      const emailMatch = await findRawUserByIdentity(normalizedClerkId, normalizedEmail);
+      if (emailMatch) {
+        if (isLinkedToDifferentClerkUser(emailMatch.clerkUserId, normalizedClerkId)) {
+          return null;
+        }
+        existing = emailMatch;
+      }
+    }
+
+    if (existing && isUserDisabled(existing.status)) {
+      return { user: mapPgUser(existing, null), bootstrapped: false, accessAdded: false };
+    }
+
+    if (!existing) {
+      const newUserId = crypto.randomUUID();
+      const inserted = await pgDb
+        .insert(users)
+        .values({
+          id: newUserId,
+          clerkUserId: normalizedClerkId,
+          email: normalizedEmail,
+          firstName: identity.firstName ?? null,
+          lastName: identity.lastName ?? null,
+          status: "Active",
+        })
+        .onConflictDoNothing()
+        .returning({
+          id: users.id,
+          clerkUserId: users.clerkUserId,
+          email: users.email,
+          firstName: users.firstName,
+          lastName: users.lastName,
+          status: users.status,
+        });
+
+      let rawUser = inserted[0] ?? null;
+      let bootstrapped = Boolean(rawUser);
+
+      if (!rawUser) {
+        // Another concurrent request won the race to create this user; re-select safely.
+        rawUser = await findRawUserByIdentity(normalizedClerkId, normalizedEmail);
+        if (!rawUser || isLinkedToDifferentClerkUser(rawUser.clerkUserId, normalizedClerkId)) {
+          return null;
+        }
+        if (isUserDisabled(rawUser.status)) {
+          return { user: mapPgUser(rawUser, null), bootstrapped: false, accessAdded: false };
+        }
+        bootstrapped = false;
+      }
+
+      const ws = await ensureBootstrapAdminWorkspace(rawUser.id, null);
+      return {
+        user: mapPgUser(rawUser, ws.organizationId),
+        bootstrapped,
+        accessAdded: ws.accessAdded,
+      };
+    }
+
+    const existingAccess = await listUserAccessInternal(existing.id);
+    const hasValidAdmin = existingAccess.some((a) => ORG_ADMIN_ROLE_KEYS.has(a.role_id));
+
+    if (!hasValidAdmin) {
+      const ws = await ensureBootstrapAdminWorkspace(
+        existing.id,
+        existingAccess[0]?.organization_id ?? null
+      );
+      return {
+        user: mapPgUser(existing, ws.organizationId),
+        bootstrapped: false,
+        accessAdded: ws.accessAdded,
+      };
+    }
+
+    return {
+      user: mapPgUser(existing, existingAccess[0]?.organization_id ?? null),
+      bootstrapped: false,
+      accessAdded: false,
+    };
   }
 
   function mapPgTemplateRow(row: {
@@ -744,6 +914,27 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
       if (!row) return null;
       const memberships = await listActiveMembershipsForUser(row.id);
       return mapPgUser(row, memberships[0]?.organizationId ?? null);
+    },
+
+    async hasUnlinkedPlaceholderUsers(): Promise<boolean> {
+      const rows = await pgDb
+        .select({ id: users.id })
+        .from(users)
+        .where(
+          or(
+            isNull(users.clerkUserId),
+            sql`${users.clerkUserId} NOT LIKE 'user_%'`,
+            sql`${users.clerkUserId} LIKE '%placeholder%'`
+          )
+        )
+        .limit(1);
+      return rows.length > 0;
+    },
+
+    async ensureBootstrapAdminProvisioned(
+      identity: VerifiedClerkIdentity
+    ): Promise<TenantBootstrapAdminProvisionResult | null> {
+      return ensureBootstrapAdminProvisionedInternal(identity);
     },
 
     async getUserById(userId: string): Promise<TenantUserRecord | null> {
@@ -853,6 +1044,7 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
       );
       let bootstrapped = false;
       let preferredOrgId: string | null = null;
+      let resolvedUser: TenantUserRecord;
 
       if (!rawUser) {
         if (!isBootstrapAdmin) {
@@ -864,28 +1056,24 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
           };
         }
 
-        const newUserId = crypto.randomUUID();
-        const inserted = await pgDb
-          .insert(users)
-          .values({
-            id: newUserId,
-            clerkUserId: clerkId,
-            email: normalizedEmail,
-            firstName,
-            lastName,
-            status: "Active",
-          })
-          .returning({
-            id: users.id,
-            clerkUserId: users.clerkUserId,
-            email: users.email,
-            firstName: users.firstName,
-            lastName: users.lastName,
-            status: users.status,
-          });
-        rawUser = inserted[0];
-        preferredOrgId = await ensureBootstrapAdminWorkspace(rawUser.id, null);
-        bootstrapped = true;
+        const bootstrapResult = await ensureBootstrapAdminProvisionedInternal(identity);
+        if (!bootstrapResult) {
+          return {
+            status: "not_provisioned",
+            needsOnboarding: true,
+            error:
+              "Your account is not authorized for this workspace yet. Please contact an administrator to request access, or sign out to try a different account.",
+          };
+        }
+        if (isUserDisabled(bootstrapResult.user.status)) {
+          return {
+            status: "disabled",
+            error: "This account has been disabled. Please contact your administrator.",
+          };
+        }
+        resolvedUser = bootstrapResult.user;
+        preferredOrgId = bootstrapResult.user.organizationId;
+        bootstrapped = bootstrapResult.bootstrapped;
       } else {
         if (isUserDisabled(rawUser.status)) {
           return {
@@ -895,10 +1083,7 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
         }
 
         if (rawUser.clerkUserId !== clerkId) {
-          const existingClerkId = rawUser.clerkUserId ?? "";
-          const isAlreadyLinkedToOtherClerkUser =
-            existingClerkId.startsWith("user_") && !existingClerkId.includes("placeholder");
-          if (isAlreadyLinkedToOtherClerkUser || !identity.emailVerified) {
+          if (isLinkedToDifferentClerkUser(rawUser.clerkUserId, clerkId) || !identity.emailVerified) {
             return {
               status: "not_provisioned",
               needsOnboarding: false,
@@ -931,19 +1116,18 @@ export function createPostgresTenantStore(pgDb: PostgresDb): TenantStore {
           }
         }
 
+        resolvedUser = mapPgUser(rawUser, preferredOrgId);
+
         if (isBootstrapAdmin) {
-          const existingAccess = await listUserAccessInternal(rawUser.id);
-          const hasAdmin = existingAccess.some((a) => ORG_ADMIN_ROLE_KEYS.has(a.role_id));
-          if (!hasAdmin) {
-            preferredOrgId = await ensureBootstrapAdminWorkspace(
-              rawUser.id,
-              existingAccess[0]?.organization_id ?? null
-            );
+          const repaired = await ensureBootstrapAdminProvisionedInternal(identity);
+          if (repaired) {
+            resolvedUser = repaired.user;
+            preferredOrgId = repaired.user.organizationId;
           }
         }
       }
 
-      const mappedUser = mapPgUser(rawUser, preferredOrgId);
+      const mappedUser = resolvedUser;
       const { profile, access } = await hydrateUserProfileInternal(
         mappedUser,
         clerkId,
