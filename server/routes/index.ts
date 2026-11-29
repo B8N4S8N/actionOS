@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import express from "express";
+import type { OperationalStore } from "../db/operational-store.js";
 import type { TenantStore } from "../db/tenant-store.js";
 import type { AuthGuards } from "../middleware/auth.js";
 import type { RateLimiters } from "../middleware/rate-limit.js";
@@ -22,41 +23,12 @@ import { createPortalRouter } from "./portal.js";
 
 export interface RouteDependencies {
   tenantStore: TenantStore;
+  operationalStore: OperationalStore;
   db: Database.Database | null;
   auditService: AuditService;
   guards: AuthGuards;
   rateLimiters: RateLimiters;
   emailService?: EmailService;
-}
-
-const UNMIGRATED_OPERATIONAL_PREFIXES = [
-  "/api/inventory",
-  "/api/clients",
-  "/api/outreach",
-  "/api/facilities",
-  "/api/hmis",
-  "/api/incidents",
-  "/api/operations",
-  "/api/portal",
-] as const;
-
-function createPostgresPendingOperationalRouter(guards: AuthGuards): express.Router {
-  const router = express.Router();
-  for (const prefix of UNMIGRATED_OPERATIONAL_PREFIXES) {
-    router.all(
-      `${prefix}*`,
-      guards.requireAuth,
-      guards.requireTenant,
-      (_req, res) => {
-        res.status(503).json({
-          error:
-            "This operational module has not yet been migrated from local SQLite to shared PostgreSQL (scheduled for Phase 3).",
-          code: "STORAGE_NOT_MIGRATED",
-        });
-      }
-    );
-  }
-  return router;
 }
 
 export function registerRoutes(app: express.Express, deps: RouteDependencies): void {
@@ -85,16 +57,38 @@ export function registerRoutes(app: express.Express, deps: RouteDependencies): v
   app.use(createAdminRouter(deps.tenantStore, deps.auditService, deps.guards));
   app.use(createDashboardRouter(deps.tenantStore, deps.auditService, deps.guards));
 
-  if (deps.db) {
-    app.use(createInventoryRouter(deps.db, deps.guards, deps.rateLimiters));
-    app.use(createClientsRouter(deps.db, deps.guards));
-    app.use(createOutreachRouter(deps.db, deps.guards, deps.rateLimiters));
-    app.use(createFacilitiesRouter(deps.db, deps.guards));
-    app.use(createHmisRouter(deps.db, deps.guards));
-    app.use(createIncidentsRouter(deps.db, deps.guards));
-    app.use(createOperationsRouter(deps.db, deps.guards, deps.rateLimiters));
-    app.use(createPortalRouter(deps.db, deps.auditService, deps.guards));
-  } else {
-    app.use(createPostgresPendingOperationalRouter(deps.guards));
-  }
+  // Operational routes backed by OperationalStore (shared Postgres in production, SQLite in local dev/tests)
+  app.use(
+    createInventoryRouter(
+      deps.operationalStore,
+      deps.guards,
+      deps.rateLimiters,
+      deps.auditService
+    )
+  );
+  app.use(createClientsRouter(deps.operationalStore, deps.guards, deps.auditService));
+  app.use(
+    createOutreachRouter(
+      deps.operationalStore,
+      deps.guards,
+      deps.rateLimiters,
+      deps.auditService
+    )
+  );
+  app.use(createFacilitiesRouter(deps.operationalStore, deps.guards, deps.auditService));
+  app.use(createHmisRouter(deps.operationalStore, deps.guards, deps.auditService));
+  app.use(
+    createIncidentsRouter(deps.operationalStore, deps.guards, {
+      auditService: deps.auditService,
+    })
+  );
+  app.use(
+    createOperationsRouter(
+      deps.operationalStore,
+      deps.guards,
+      deps.rateLimiters,
+      deps.auditService
+    )
+  );
+  app.use(createPortalRouter(deps.operationalStore, deps.auditService, deps.guards));
 }

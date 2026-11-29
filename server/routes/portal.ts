@@ -1,6 +1,11 @@
 import crypto from "crypto";
 import type Database from "better-sqlite3";
 import { Router, type Request } from "express";
+import {
+  resolveOperationalStore,
+  type OperationalStore,
+} from "../db/operational-store.js";
+import { isDatabaseConnectionError } from "../db/postgres.js";
 import { getAuthContext, type AuthGuards } from "../middleware/auth.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
 import { validate } from "../middleware/validate.js";
@@ -66,23 +71,6 @@ export interface PortalDocumentRecord {
   facility_id: string | null;
   category: string;
   contains_phi: boolean;
-  file_name: string;
-  mime_type: string;
-  file_size_bytes: number;
-  storage_bucket: string;
-  storage_key: string;
-  upload_status: string;
-  notes: string | null;
-  created_at: string;
-}
-
-interface SqlitePortalDocumentRow {
-  id: string;
-  organization_id: string;
-  user_id: string;
-  facility_id: string | null;
-  category: string;
-  contains_phi: number;
   file_name: string;
   mime_type: string;
   file_size_bytes: number;
@@ -173,21 +161,13 @@ export function ensurePortalTables(db: Database.Database): void {
   `);
 }
 
-function mapDocumentRow(row: SqlitePortalDocumentRow): PortalDocumentRecord {
-  return {
-    ...row,
-    contains_phi: Boolean(row.contains_phi),
-  };
-}
-
 export function createPortalRouter(
-  db: Database.Database,
+  storeOrDb: OperationalStore | Database.Database,
   auditService: AuditService,
   guards: AuthGuards,
   defaultUploadService?: PortalUploadService
 ): Router {
-  ensurePortalTables(db);
-
+  const store = resolveOperationalStore(storeOrDb);
   const router = Router();
   const fallbackUploadService = defaultUploadService ?? createPortalUploadService();
 
@@ -203,74 +183,11 @@ export function createPortalRouter(
    * Returns the authenticated resident's own safe portal profile and self-only
    * counts — never exposes staff records or other residents' data.
    */
-  router.get("/api/portal/me", (req, res) => {
+  router.get("/api/portal/me", async (req, res) => {
     try {
       const auth = getAuthContext(res);
       const uploadService = resolveUploadService(req);
-
-      const org = db
-        .prepare("SELECT id, name FROM Organizations WHERE id = ?")
-        .get(auth.organizationId) as { id: string; name: string } | undefined;
-
-      const facility = auth.facilityId
-        ? ((db
-            .prepare(
-              "SELECT id, name, address, type FROM Locations WHERE id = ? AND organization_id = ?"
-            )
-            .get(auth.facilityId, auth.organizationId) as
-            | { id: string; name: string; address: string | null; type: string | null }
-            | undefined) ?? null)
-        : null;
-
-      const pref = db
-        .prepare(
-          "SELECT language FROM Portal_Preferences WHERE organization_id = ? AND user_id = ?"
-        )
-        .get(auth.organizationId, auth.userId) as { language: PortalLanguage } | undefined;
-
-      const statusRows = db
-        .prepare(
-          `SELECT status, COUNT(*) as count
-           FROM Portal_Requests
-           WHERE organization_id = ? AND user_id = ?
-           GROUP BY status`
-        )
-        .all(auth.organizationId, auth.userId) as Array<{
-        status: PortalRequestStatus;
-        count: number;
-      }>;
-
-      const requestCounts = {
-        total: 0,
-        active: 0,
-        submitted: 0,
-        in_review: 0,
-        scheduled: 0,
-        completed: 0,
-      };
-      for (const row of statusRows) {
-        const count = Number(row.count) || 0;
-        requestCounts.total += count;
-        if (row.status in requestCounts) {
-          requestCounts[row.status] = count;
-        }
-        if (row.status !== "completed") {
-          requestCounts.active += count;
-        }
-      }
-
-      const messageCountRow = db
-        .prepare(
-          "SELECT COUNT(*) as count FROM Portal_Messages WHERE organization_id = ? AND user_id = ?"
-        )
-        .get(auth.organizationId, auth.userId) as { count: number };
-
-      const documentCountRow = db
-        .prepare(
-          "SELECT COUNT(*) as count FROM Portal_Documents WHERE organization_id = ? AND user_id = ?"
-        )
-        .get(auth.organizationId, auth.userId) as { count: number };
-
+      const portalMe = await store.getPortalMe(auth);
       const uploadStatus = uploadService.getStatus();
 
       return res.json({
@@ -279,17 +196,10 @@ export function createPortalRouter(
           firstName: auth.firstName,
           lastName: auth.lastName,
         },
-        organization: {
-          id: org?.id ?? auth.organizationId,
-          name: org?.name ?? "Resident Services",
-        },
-        facility,
-        language: pref?.language ?? "en",
-        counts: {
-          requests: requestCounts,
-          messages: Number(messageCountRow?.count) || 0,
-          documents: Number(documentCountRow?.count) || 0,
-        },
+        organization: portalMe.organization,
+        facility: portalMe.facility,
+        language: (portalMe.language as PortalLanguage) || "en",
+        counts: portalMe.counts,
         capabilities: {
           storageConfigured: uploadStatus.storageConfigured,
           phiUploadsEnabled: uploadStatus.phiUploadsEnabled,
@@ -298,6 +208,12 @@ export function createPortalRouter(
         },
       });
     } catch (error) {
+      if (isDatabaseConnectionError(error)) {
+        return res.status(503).json({
+          error: "Database is temporarily unavailable. Please try again shortly.",
+          code: "DATABASE_UNREACHABLE",
+        });
+      }
       console.error("[Portal] GET /api/portal/me error:", error);
       return res.status(500).json({
         error: "Failed to load resident portal profile.",
@@ -319,12 +235,7 @@ export function createPortalRouter(
         const body = req.body as UpdatePortalPreferencesInput;
         const now = new Date().toISOString();
 
-        db.prepare(
-          `INSERT INTO Portal_Preferences (organization_id, user_id, language, updated_at)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(organization_id, user_id)
-           DO UPDATE SET language = excluded.language, updated_at = excluded.updated_at`
-        ).run(auth.organizationId, auth.userId, body.language, now);
+        await store.upsertPortalLanguage(auth.organizationId, auth.userId, body.language, now);
 
         const auditCtx = extractRequestAuditContext(req);
         await auditService.record({
@@ -341,6 +252,12 @@ export function createPortalRouter(
 
         return res.json({ language: body.language, updated_at: now });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("[Portal] PATCH /api/portal/me error:", error);
         return res.status(500).json({
           error: "Failed to update portal preferences.",
@@ -357,39 +274,25 @@ export function createPortalRouter(
   router.get(
     "/api/portal/requests",
     validate({ query: listPortalRequestsQuerySchema }),
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const auth = getAuthContext(res);
         const query = (res.locals.validatedQuery ?? {}) as ListPortalRequestsQuery;
 
-        const clauses = ["organization_id = ?", "user_id = ?"];
-        const params: unknown[] = [auth.organizationId, auth.userId];
-
-        if (query.status) {
-          clauses.push("status = ?");
-          params.push(query.status);
-        }
-        if (query.category) {
-          clauses.push("category = ?");
-          params.push(query.category);
-        }
-
-        const limit = query.limit ?? 50;
-        params.push(limit);
-
-        const requests = db
-          .prepare(
-            `SELECT id, organization_id, user_id, facility_id, category, title, description,
-                    preferred_time, priority, status, created_at, updated_at
-             FROM Portal_Requests
-             WHERE ${clauses.join(" AND ")}
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT ?`
-          )
-          .all(...params) as PortalRequestRecord[];
+        const requests = (await store.listPortalRequests(auth.organizationId, auth.userId, {
+          status: query.status,
+          category: query.category,
+          limit: query.limit ?? 50,
+        })) as PortalRequestRecord[];
 
         return res.json({ requests });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("[Portal] GET /api/portal/requests error:", error);
         return res.status(500).json({
           error: "Failed to fetch portal requests.",
@@ -406,19 +309,14 @@ export function createPortalRouter(
   router.get(
     "/api/portal/requests/:id",
     validate({ params: portalResourceIdParamSchema }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const auth = getAuthContext(res);
-        const requestRecord = db
-          .prepare(
-            `SELECT id, organization_id, user_id, facility_id, category, title, description,
-                    preferred_time, priority, status, created_at, updated_at
-             FROM Portal_Requests
-             WHERE id = ? AND organization_id = ? AND user_id = ?`
-          )
-          .get(req.params.id, auth.organizationId, auth.userId) as
-          | PortalRequestRecord
-          | undefined;
+        const requestRecord = (await store.getPortalRequestById(
+          auth.organizationId,
+          auth.userId,
+          req.params.id
+        )) as PortalRequestRecord | null;
 
         if (!requestRecord) {
           return res.status(404).json({
@@ -429,6 +327,12 @@ export function createPortalRouter(
 
         return res.json({ request: requestRecord });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("[Portal] GET /api/portal/requests/:id error:", error);
         return res.status(500).json({
           error: "Failed to load portal request.",
@@ -452,25 +356,18 @@ export function createPortalRouter(
         const id = crypto.randomUUID();
         const now = new Date().toISOString();
 
-        db.prepare(
-          `INSERT INTO Portal_Requests (
-            id, organization_id, user_id, facility_id,
-            category, title, description, preferred_time, priority, status,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?)`
-        ).run(
+        const created = (await store.createPortalRequest({
           id,
-          auth.organizationId,
-          auth.userId,
-          auth.facilityId ?? null,
-          body.category,
-          body.title,
-          body.description,
-          body.preferred_time ?? null,
-          body.priority,
+          organizationId: auth.organizationId,
+          userId: auth.userId,
+          facilityId: auth.facilityId ?? null,
+          category: body.category,
+          title: body.title,
+          description: body.description,
+          preferredTime: body.preferred_time ?? null,
+          priority: body.priority,
           now,
-          now
-        );
+        })) as PortalRequestRecord;
 
         const auditCtx = extractRequestAuditContext(req);
         await auditService.record({
@@ -489,17 +386,14 @@ export function createPortalRouter(
           },
         });
 
-        const created = db
-          .prepare(
-            `SELECT id, organization_id, user_id, facility_id, category, title, description,
-                    preferred_time, priority, status, created_at, updated_at
-             FROM Portal_Requests
-             WHERE id = ? AND organization_id = ? AND user_id = ?`
-          )
-          .get(id, auth.organizationId, auth.userId) as PortalRequestRecord;
-
         return res.status(201).json({ request: created });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("[Portal] POST /api/portal/requests error:", error);
         return res.status(500).json({
           error: "Failed to submit portal request.",
@@ -516,35 +410,24 @@ export function createPortalRouter(
   router.get(
     "/api/portal/messages",
     validate({ query: listPortalMessagesQuerySchema }),
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const auth = getAuthContext(res);
         const query = (res.locals.validatedQuery ?? {}) as ListPortalMessagesQuery;
 
-        const clauses = ["organization_id = ?", "user_id = ?"];
-        const params: unknown[] = [auth.organizationId, auth.userId];
-
-        if (query.request_id) {
-          clauses.push("request_id = ?");
-          params.push(query.request_id);
-        }
-
-        const limit = query.limit ?? 50;
-        params.push(limit);
-
-        const messages = db
-          .prepare(
-            `SELECT id, organization_id, user_id, request_id, sender_type, sender_id,
-                    subject, body, created_at
-             FROM Portal_Messages
-             WHERE ${clauses.join(" AND ")}
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT ?`
-          )
-          .all(...params) as PortalMessageRecord[];
+        const messages = (await store.listPortalMessages(auth.organizationId, auth.userId, {
+          requestId: query.request_id ?? null,
+          limit: query.limit ?? 50,
+        })) as PortalMessageRecord[];
 
         return res.json({ messages });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("[Portal] GET /api/portal/messages error:", error);
         return res.status(500).json({
           error: "Failed to fetch portal messages.",
@@ -567,13 +450,11 @@ export function createPortalRouter(
         const body = req.body as CreatePortalMessageInput;
 
         if (body.request_id) {
-          const ownedRequest = db
-            .prepare(
-              "SELECT id FROM Portal_Requests WHERE id = ? AND organization_id = ? AND user_id = ?"
-            )
-            .get(body.request_id, auth.organizationId, auth.userId) as
-            | { id: string }
-            | undefined;
+          const ownedRequest = await store.getPortalRequestById(
+            auth.organizationId,
+            auth.userId,
+            body.request_id
+          );
 
           if (!ownedRequest) {
             return res.status(404).json({
@@ -586,21 +467,17 @@ export function createPortalRouter(
         const id = crypto.randomUUID();
         const now = new Date().toISOString();
 
-        db.prepare(
-          `INSERT INTO Portal_Messages (
-            id, organization_id, user_id, request_id,
-            sender_type, sender_id, subject, body, created_at
-          ) VALUES (?, ?, ?, ?, 'resident', ?, ?, ?, ?)`
-        ).run(
+        const created = (await store.createPortalMessage({
           id,
-          auth.organizationId,
-          auth.userId,
-          body.request_id ?? null,
-          auth.userId,
-          body.subject ?? null,
-          body.body,
-          now
-        );
+          organizationId: auth.organizationId,
+          userId: auth.userId,
+          requestId: body.request_id ?? null,
+          senderType: "resident",
+          senderId: auth.userId,
+          subject: body.subject ?? null,
+          body: body.body,
+          now,
+        })) as PortalMessageRecord;
 
         const auditCtx = extractRequestAuditContext(req);
         await auditService.record({
@@ -618,17 +495,14 @@ export function createPortalRouter(
           },
         });
 
-        const created = db
-          .prepare(
-            `SELECT id, organization_id, user_id, request_id, sender_type, sender_id,
-                    subject, body, created_at
-             FROM Portal_Messages
-             WHERE id = ? AND organization_id = ? AND user_id = ?`
-          )
-          .get(id, auth.organizationId, auth.userId) as PortalMessageRecord;
-
         return res.status(201).json({ message: created });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("[Portal] POST /api/portal/messages error:", error);
         return res.status(500).json({
           error: "Failed to send message.",
@@ -645,42 +519,30 @@ export function createPortalRouter(
   router.get(
     "/api/portal/documents",
     validate({ query: listPortalDocumentsQuerySchema }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const auth = getAuthContext(res);
         const query = (res.locals.validatedQuery ?? {}) as ListPortalDocumentsQuery;
         const uploadService = resolveUploadService(req);
         const status = uploadService.getStatus();
 
-        const clauses = ["organization_id = ?", "user_id = ?"];
-        const params: unknown[] = [auth.organizationId, auth.userId];
-
-        if (query.category) {
-          clauses.push("category = ?");
-          params.push(query.category);
-        }
-
-        const limit = query.limit ?? 50;
-        params.push(limit);
-
-        const rows = db
-          .prepare(
-            `SELECT id, organization_id, user_id, facility_id, category, contains_phi,
-                    file_name, mime_type, file_size_bytes, storage_bucket, storage_key,
-                    upload_status, notes, created_at
-             FROM Portal_Documents
-             WHERE ${clauses.join(" AND ")}
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT ?`
-          )
-          .all(...params) as SqlitePortalDocumentRow[];
+        const documents = (await store.listPortalDocuments(auth.organizationId, auth.userId, {
+          category: query.category ?? null,
+          limit: query.limit ?? 50,
+        })) as PortalDocumentRecord[];
 
         return res.json({
-          documents: rows.map(mapDocumentRow),
+          documents,
           storageConfigured: status.storageConfigured,
           phiUploadsEnabled: status.phiUploadsEnabled,
         });
       } catch (error) {
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
         console.error("[Portal] GET /api/portal/documents error:", error);
         return res.status(500).json({
           error: "Failed to fetch portal documents.",
@@ -758,6 +620,13 @@ export function createPortalRouter(
           });
         }
 
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
+          });
+        }
+
         console.error("[Portal] POST /api/portal/documents/upload-url error:", error);
         return res.status(500).json({
           error: "Failed to prepare document upload.",
@@ -809,11 +678,12 @@ export function createPortalRouter(
           });
         }
 
-        const existing = db
-          .prepare("SELECT id FROM Portal_Documents WHERE storage_key = ?")
-          .get(body.storage_key) as { id: string } | undefined;
+        const exists = await store.hasPortalDocumentWithStorageKey(
+          auth.organizationId,
+          body.storage_key
+        );
 
-        if (existing) {
+        if (exists) {
           return res.status(409).json({
             error: "A document with this storage key has already been registered.",
             code: "DUPLICATE_DOCUMENT",
@@ -823,27 +693,21 @@ export function createPortalRouter(
         const id = crypto.randomUUID();
         const now = new Date().toISOString();
 
-        db.prepare(
-          `INSERT INTO Portal_Documents (
-            id, organization_id, user_id, facility_id,
-            category, contains_phi, file_name, mime_type, file_size_bytes,
-            storage_bucket, storage_key, upload_status, notes, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploaded', ?, ?)`
-        ).run(
+        const created = (await store.createPortalDocument({
           id,
-          auth.organizationId,
-          auth.userId,
-          auth.facilityId ?? null,
-          body.category,
-          validated.containsPhi ? 1 : 0,
-          body.file_name,
-          validated.mimeType,
-          body.file_size_bytes,
-          bucket,
-          body.storage_key,
-          body.notes ?? null,
-          now
-        );
+          organizationId: auth.organizationId,
+          userId: auth.userId,
+          facilityId: auth.facilityId ?? null,
+          category: body.category,
+          containsPhi: validated.containsPhi,
+          fileName: body.file_name,
+          mimeType: validated.mimeType,
+          fileSizeBytes: body.file_size_bytes,
+          storageBucket: bucket,
+          storageKey: body.storage_key,
+          notes: body.notes ?? null,
+          now,
+        })) as PortalDocumentRecord;
 
         await auditService.record({
           actorId: auth.actorId,
@@ -863,17 +727,7 @@ export function createPortalRouter(
           },
         });
 
-        const row = db
-          .prepare(
-            `SELECT id, organization_id, user_id, facility_id, category, contains_phi,
-                    file_name, mime_type, file_size_bytes, storage_bucket, storage_key,
-                    upload_status, notes, created_at
-             FROM Portal_Documents
-             WHERE id = ? AND organization_id = ? AND user_id = ?`
-          )
-          .get(id, auth.organizationId, auth.userId) as SqlitePortalDocumentRow;
-
-        return res.status(201).json({ document: mapDocumentRow(row) });
+        return res.status(201).json({ document: created });
       } catch (error) {
         if (error instanceof PortalUploadError) {
           if (error.code === "PHI_NOT_ENABLED") {
@@ -896,6 +750,13 @@ export function createPortalRouter(
           return res.status(error.status).json({
             error: error.message,
             code: error.code,
+          });
+        }
+
+        if (isDatabaseConnectionError(error)) {
+          return res.status(503).json({
+            error: "Database is temporarily unavailable. Please try again shortly.",
+            code: "DATABASE_UNREACHABLE",
           });
         }
 

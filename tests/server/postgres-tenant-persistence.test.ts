@@ -602,12 +602,12 @@ describe("Shared Postgres auth & tenant persistence (INFRA-01, DEC-05)", () => {
       .set("x-test-user", founderHeader);
     expect(revokeInv.status).toBe(200);
 
-    // Unmigrated Phase 3 operational endpoint responds honestly with 503 STORAGE_NOT_MIGRATED instead of crashing
+    // Phase 3 operational routes now persist in shared PostgreSQL (no 503 STORAGE_NOT_MIGRATED)
     const phase3Res = await request(app)
       .get("/api/clients")
       .set("x-test-user", founderHeader);
-    expect(phase3Res.status).toBe(503);
-    expect(phase3Res.body.code).toBe("STORAGE_NOT_MIGRATED");
+    expect(phase3Res.status).toBe(200);
+    expect(Array.isArray(phase3Res.body)).toBe(true);
   });
 });
 
@@ -723,8 +723,8 @@ describe("Shared Postgres cold-start bootstrap auth & PR #53 parity", () => {
       .get("/api/clients")
       .set("Authorization", "Bearer founder-tok")
       .set("X-Organization-Id", DEFAULT_POSTGRES_ORG_ID);
-    expect(phase3Res.status).toBe(503);
-    expect(phase3Res.body.code).toBe("STORAGE_NOT_MIGRATED");
+    expect(phase3Res.status).toBe(200);
+    expect(Array.isArray(phase3Res.body)).toBe(true);
 
     expect(profileResolver).toHaveBeenCalledTimes(1);
   });

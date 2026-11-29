@@ -2,10 +2,11 @@ import { Type } from "@google/genai";
 import type Database from "better-sqlite3";
 import { Router, type Request, type Response } from "express";
 import {
-  getAuthContext,
-  verifyFacilityAccess,
-  type AuthGuards,
-} from "../middleware/auth.js";
+  resolveOperationalStore,
+  type OperationalStore,
+} from "../db/operational-store.js";
+import { isDatabaseConnectionError } from "../db/postgres.js";
+import { getAuthContext, type AuthGuards } from "../middleware/auth.js";
 import type { RateLimiters } from "../middleware/rate-limit.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
 import { validate } from "../middleware/validate.js";
@@ -52,6 +53,12 @@ function handleInventoryError(res: Response, error: unknown, fallbackMessage: st
       ...(error.details ? { details: error.details } : {}),
     });
   }
+  if (isDatabaseConnectionError(error)) {
+    return res.status(503).json({
+      error: "Database is temporarily unavailable. Please try again shortly.",
+      code: "DATABASE_UNREACHABLE",
+    });
+  }
   console.error("[Inventory] Unexpected error:", error);
   return res.status(500).json({
     error: fallbackMessage,
@@ -68,19 +75,28 @@ function getVisionModelName(): string {
 }
 
 export function createInventoryRouter(
-  db: Database.Database,
+  storeOrDb: OperationalStore | Database.Database,
   guards: AuthGuards,
   rateLimiters: RateLimiters,
   explicitAuditService?: AuditService
 ): Router {
+  const store = resolveOperationalStore(storeOrDb);
   const router = Router();
-  const inventoryService = createInventoryService(db);
-  const fallbackAuditService = createAuditService({ sqliteDb: db });
+  const inventoryService = createInventoryService(store);
+  const fallbackAuditService = store.sqliteDb
+    ? createAuditService({ sqliteDb: store.sqliteDb })
+    : null;
 
-  const resolveAuditService = (req: Request): AuditService =>
-    explicitAuditService ??
-    (req.app?.locals?.auditService as AuditService | undefined) ??
-    fallbackAuditService;
+  const resolveAuditService = (req: Request): AuditService => {
+    const svc =
+      explicitAuditService ??
+      (req.app?.locals?.auditService as AuditService | undefined) ??
+      fallbackAuditService;
+    if (!svc) {
+      throw new Error("AuditService is required when running inventory router on PostgreSQL.");
+    }
+    return svc;
+  };
 
   router.get(
     "/api/inventory",
@@ -88,13 +104,13 @@ export function createInventoryRouter(
     guards.requireTenant,
     guards.requireCapability("inventory:read"),
     validate({ query: inventoryListQuerySchema }),
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const authContext = getAuthContext(res);
         const query = (res.locals.validatedQuery ?? {}) as InventoryListQuery;
         const facilityId = query.location_id || query.facility_id || null;
 
-        const items = inventoryService.listItems(authContext, {
+        const items = await inventoryService.listItems(authContext, {
           category: query.category,
           facilityId,
           lowStockOnly: query.low_stock_only,
@@ -113,13 +129,13 @@ export function createInventoryRouter(
     guards.requireTenant,
     guards.requireCapability("inventory:read"),
     validate({ query: inventoryListQuerySchema }),
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const authContext = getAuthContext(res);
         const query = (res.locals.validatedQuery ?? {}) as InventoryListQuery;
         const facilityId = query.location_id || query.facility_id || null;
 
-        const items = inventoryService.listItems(authContext, {
+        const items = await inventoryService.listItems(authContext, {
           category: query.category,
           facilityId,
           lowStockOnly: true,
@@ -138,13 +154,13 @@ export function createInventoryRouter(
     guards.requireTenant,
     guards.requireCapability("inventory:read"),
     validate({ query: inventoryTransactionsQuerySchema }),
-    (_req, res) => {
+    async (_req, res) => {
       try {
         const authContext = getAuthContext(res);
         const query = (res.locals.validatedQuery ?? {}) as InventoryTransactionsQuery;
         const facilityId = query.location_id || query.facility_id || null;
 
-        const transactions = inventoryService.listTransactions(authContext, {
+        const transactions = await inventoryService.listTransactions(authContext, {
           facilityId,
           itemId: query.item_id ?? null,
           type: query.type,
@@ -249,7 +265,10 @@ export function createInventoryRouter(
           body.facilityId ?? body.facility_id ?? body.location_id ?? null;
 
         if (requestedFacilityId) {
-          const facilityCheck = verifyFacilityAccess(db, authContext, requestedFacilityId);
+          const facilityCheck = await store.verifyFacilityAccess(
+            authContext,
+            requestedFacilityId
+          );
           if (!facilityCheck.ok) {
             return res.status(facilityCheck.status ?? 403).json({
               error: facilityCheck.error,
@@ -258,7 +277,7 @@ export function createInventoryRouter(
           }
         }
 
-        const existingCatalog = inventoryService.listItems(authContext, {
+        const existingCatalog = await inventoryService.listItems(authContext, {
           facilityId: requestedFacilityId,
         });
         const resolvedFacilityId =
@@ -333,7 +352,7 @@ export function createInventoryRouter(
         const body = req.body as InventoryVisionBody;
         const facilityId = (body.location_id ?? body.facility_id)!;
 
-        const facilityCheck = verifyFacilityAccess(db, authContext, facilityId);
+        const facilityCheck = await store.verifyFacilityAccess(authContext, facilityId);
         if (!facilityCheck.ok) {
           return res.status(facilityCheck.status ?? 403).json({
             error: facilityCheck.error,
@@ -350,7 +369,7 @@ export function createInventoryRouter(
           });
         }
 
-        const facilityItems = inventoryService.listItems(authContext, { facilityId });
+        const facilityItems = await inventoryService.listItems(authContext, { facilityId });
         const dynamicList = facilityItems.map((i) => i.item_name).join(", ");
 
         const prompt = `You are an inventory specialist. Compare this image to our Master List: [${dynamicList}]. Count the items in this pile. Return ONLY a JSON object: {"recognized": [{"name": "item_name", "qty": count}], "unknown": [{"description": "description"}]}. If an item is not in the list, mark as unknown.`;
@@ -449,6 +468,9 @@ export function createInventoryRouter(
           unknown,
         });
       } catch (error: unknown) {
+        if (error instanceof InventoryServiceError || isDatabaseConnectionError(error)) {
+          return handleInventoryError(res, error, "Failed to analyze inventory image.");
+        }
         console.error("Vision API Error:", error);
         return res.status(503).json({
           error:
@@ -475,20 +497,21 @@ export function createInventoryRouter(
         const body = (req.body ?? {}) as InventoryReorderBody;
         const facilityId = body.location_id || body.facility_id || null;
 
-        const scopedInventory = inventoryService.listItems(authContext, { facilityId });
+        const scopedInventory = await inventoryService.listItems(authContext, { facilityId });
         const lowStockItems = scopedInventory.filter((item) => item.is_low_stock);
 
         const ai = getAiClient();
         if (!ai) {
           return res.status(503).json({
-            error: "AI service is not configured (GEMINI_API_KEY is unset). Showing threshold-based alerts.",
+            error:
+              "AI service is not configured (GEMINI_API_KEY is unset). Showing threshold-based alerts.",
             code: "AI_UNAVAILABLE",
             fallback: "threshold_alerts",
             low_stock_items: lowStockItems,
           });
         }
 
-        const txs = inventoryService.listTransactions(authContext, {
+        const txs = await inventoryService.listTransactions(authContext, {
           facilityId,
           limit: 200,
         });
@@ -530,7 +553,7 @@ export function createInventoryRouter(
 
         return res.json(Array.isArray(alerts) ? alerts : []);
       } catch (error: unknown) {
-        if (error instanceof InventoryServiceError) {
+        if (error instanceof InventoryServiceError || isDatabaseConnectionError(error)) {
           return handleInventoryError(res, error, "Failed to analyze reorder intelligence.");
         }
         console.error("Reorder Intelligence API Error:", error);
@@ -552,10 +575,10 @@ export function createInventoryRouter(
     guards.requireTenant,
     guards.requireCapability("inventory:read"),
     validate({ params: inventoryIdParamSchema }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const authContext = getAuthContext(res);
-        const item = inventoryService.getItemById(authContext, req.params.id);
+        const item = await inventoryService.getItemById(authContext, req.params.id);
         return res.json(item);
       } catch (error) {
         return handleInventoryError(res, error, "Failed to fetch inventory item.");

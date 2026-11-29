@@ -23,7 +23,7 @@ A configurable, multi-tenant nonprofit operations platform in active early-acces
 
 - **Frontend:** React 19, TypeScript, Vite 6, Tailwind CSS 4, React Router 7, Motion, Lucide React
 - **Backend:** Express.js (`server.ts`, modular `server/routes/`, `server/services/`, `server/db/`)
-- **Database:** Shared **Supabase PostgreSQL + Drizzle ORM** (`DATABASE_URL`) for auth, organizations, facilities, memberships, roles, invitations, module entitlements, dashboard configs, admin users/locations, and append-only audit logs (`INFRA-01`, `DEC-05`); automatic local SQLite (`better-sqlite3`) fallback when `DATABASE_URL` is unset for local development and tests
+- **Database:** Shared **Supabase PostgreSQL + Drizzle ORM** (`DATABASE_URL`) for auth, organizations, facilities, memberships, roles, invitations, module entitlements, dashboard configs, admin users/locations, append-only audit logs, and all operational modules (operations/HR, facilities/occupancy/maintenance, SOS incidents, inventory, clients/caseloads, outreach, HMIS, and resident portal) (`INFRA-01`, `DEC-05`); automatic local SQLite (`better-sqlite3`) fallback when `DATABASE_URL` is unset for local development and tests
 - **Authentication:** Clerk (`@clerk/clerk-react` + `@clerk/express`, server-side JWT verification enforced per `DEC-04`)
 - **AI (Server-Side Only):** Google Gemini API (`@google/genai`); API keys are strictly server-side and are never bundled into client assets
 
@@ -76,11 +76,11 @@ GEMINI_API_KEY=AIza...
 ### 3. Database Setup & Migrations (Supabase Postgres / Vercel)
 
 When `DATABASE_URL` is configured:
-- The server routes all auth, organization, facility, membership, role, invitation, entitlement, dashboard config, admin user/location, and audit log reads/writes through **Drizzle ORM on Postgres** (`server/db/tenant-store-postgres.ts`), enforcing `organization_id` scoping and PostgreSQL RLS session context (`app.current_org_id`).
+- The server routes all tenant/auth (`server/db/tenant-store-postgres.ts`), append-only audit (`server/services/audit.ts`), and operational (`server/db/operational-store-postgres.ts`) reads and writes through **Drizzle ORM on Postgres**, enforcing `organization_id` scoping and PostgreSQL RLS session context (`app.current_org_id`).
 - No local SQLite file is created or required, and if Postgres is unreachable the server fails honestly with HTTP `503 DATABASE_UNREACHABLE` instead of falling back to `/tmp`.
-- **Phase 3 scope note:** Operational tables (`clients`, `inventory`, `rooms`, `incidents`, `tasks`, `outreach`) remain on SQLite when `DATABASE_URL` is unset and return HTTP `503 STORAGE_NOT_MIGRATED` in Postgres mode until Phase 3 migration completes.
+- All 8 operational route modules (`operations`, `facilities`, `incidents`, `inventory`, `clients`, `outreach`, `hmis`, and `portal`) run on shared PostgreSQL when `DATABASE_URL` is set, while preserving full SQLite support for local development and tests when `DATABASE_URL` is unset.
 
-Apply versioned Drizzle migrations (`drizzle/0000`–`0004`) before deploying against a Postgres database using the **migration / owner role** (e.g. Supabase `postgres`):
+Apply versioned Drizzle migrations (`drizzle/0000`–`0005`) before deploying against a Postgres database using the **migration / owner role** (e.g. Supabase `postgres`):
 
 ```bash
 DATABASE_URL="postgresql://postgres.<ref>:<password>@<pooler-or-direct-host>:5432/postgres?sslmode=require" npm run db:migrate
@@ -93,7 +93,34 @@ DATABASE_URL="postgresql://postgres.<ref>:<password>@<pooler-or-direct-host>:543
 DATABASE_URL="postgresql://postgres.<ref>:<password>@<pooler-or-direct-host>:5432/postgres?sslmode=require" npx tsx server/db/repair-org-admins.ts --apply
 ```
 
-On Vercel, set `DATABASE_URL` in **Project Settings → Environment Variables** to the **Supabase Supavisor pooler URI** (IPv4-compatible session `:5432` or transaction `:6543` pooler) using a **dedicated `NOSUPERUSER NOBYPASSRLS` application role** (with `USAGE` on `public` and `SELECT, INSERT, UPDATE, DELETE` on `public` tables) so PostgreSQL RLS is actively enforced on runtime traffic. Keep `npm run db:migrate` and `server/db/repair-org-admins.ts` on the migration/owner (`postgres`) role.
+#### Provisioning a Dedicated Runtime App Role (`NOSUPERUSER NOBYPASSRLS`)
+
+Never run production application traffic as the `postgres` owner/superuser role (which bypasses RLS). Before pointing Vercel at a Supabase Postgres project, run the following SQL once as the migration/owner (`postgres`) role to create a least-privilege application role whose queries are strictly governed by PostgreSQL RLS:
+
+```sql
+-- 1. Create a non-superuser role that CANNOT bypass Row-Level Security.
+--    Replace <STRONG_GENERATED_PASSWORD> with a high-entropy secret stored in your secret manager.
+CREATE ROLE actionos_app LOGIN PASSWORD '<STRONG_GENERATED_PASSWORD>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+
+-- 2. Grant schema usage and DML privileges on existing tables/sequences in public.
+GRANT USAGE ON SCHEMA public TO actionos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO actionos_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO actionos_app;
+
+-- 3. Ensure future migrations created by the owner role remain accessible to actionos_app.
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO actionos_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT USAGE, SELECT ON SEQUENCES TO actionos_app;
+```
+
+Then configure `DATABASE_URL` in **Vercel → Project Settings → Environment Variables** to the **Supabase Supavisor pooler URI** (IPv4-compatible session `:5432` or transaction `:6543` pooler) using `actionos_app.<project-ref>` and its password:
+
+```text
+postgresql://actionos_app.<project-ref>:<password>@<region-pooler-host>:6543/postgres?sslmode=require
+```
+
+Keep `npm run db:migrate` and `server/db/repair-org-admins.ts` on the migration/owner (`postgres`) role.
 
 ### 4. Run Locally
 

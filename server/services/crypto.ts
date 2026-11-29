@@ -346,6 +346,78 @@ export function isPhiEnabled(
   return getPhiGateStatus(db, organizationId).phiEnabled;
 }
 
+export interface OrgSettingsReader {
+  getOrganizationSettingsJson(organizationId: string): Promise<string | null>;
+}
+
+/**
+ * Storage-agnostic async PHI gate evaluator (`DEC-06`) that supports both SQLite
+ * and shared PostgreSQL via `OperationalStore.getOrganizationSettingsJson`.
+ */
+export async function getPhiGateStatusAsync(
+  storeOrDb?: OrgSettingsReader | Database.Database | null,
+  organizationId?: string | null
+): Promise<PhiGateStatus> {
+  const rawEnv =
+    process.env.PHI_BAA_ENABLED?.trim().toLowerCase() ??
+    process.env.PHI_ENABLED?.trim().toLowerCase() ??
+    "";
+
+  const envExplicitlyFalse = rawEnv === "false" || rawEnv === "0";
+  const envFlagEnabled = rawEnv === "true" || rawEnv === "1";
+
+  let orgSettingEnabled = false;
+  if (storeOrDb && organizationId && !envExplicitlyFalse) {
+    try {
+      let rawSettings: string | null = null;
+      if (
+        typeof storeOrDb === "object" &&
+        "getOrganizationSettingsJson" in storeOrDb &&
+        typeof storeOrDb.getOrganizationSettingsJson === "function"
+      ) {
+        rawSettings = await storeOrDb.getOrganizationSettingsJson(organizationId);
+      } else if ("prepare" in storeOrDb && typeof storeOrDb.prepare === "function") {
+        const row = storeOrDb
+          .prepare("SELECT settings_json FROM Organizations WHERE id = ?")
+          .get(organizationId) as { settings_json?: string | null } | undefined;
+        rawSettings = row?.settings_json ?? null;
+      }
+      const settings = parseOrgSettings(rawSettings);
+      orgSettingEnabled =
+        settings.phi_baa_enabled === true || settings.phi_enabled === true;
+    } catch {
+      orgSettingEnabled = false;
+    }
+  }
+
+  const encryptionKeyConfigured = isEncryptionKeyConfigured();
+  const isProd = (process.env.NODE_ENV ?? "development").toLowerCase() === "production";
+  const requestedEnabled = !envExplicitlyFalse && (envFlagEnabled || orgSettingEnabled);
+
+  // In production, fail closed if PHI is toggled on without a valid PHI_ENCRYPTION_KEY
+  const phiEnabled = requestedEnabled && (!isProd || encryptionKeyConfigured);
+
+  return {
+    phiEnabled,
+    envFlagEnabled,
+    orgSettingEnabled,
+    encryptionKeyConfigured,
+    mode: phiEnabled ? "phi_enabled" : "non_phi_pilot",
+    message: phiEnabled
+      ? "PHI processing is enabled with AES-256-GCM field encryption and audit logging."
+      : requestedEnabled && isProd && !encryptionKeyConfigured
+        ? "PHI processing is blocked: PHI_ENCRYPTION_KEY must be configured in production before enabling PHI."
+        : PHI_DISABLED_MESSAGE,
+  };
+}
+
+export async function isPhiEnabledAsync(
+  storeOrDb?: OrgSettingsReader | Database.Database | null,
+  organizationId?: string | null
+): Promise<boolean> {
+  return (await getPhiGateStatusAsync(storeOrDb, organizationId)).phiEnabled;
+}
+
 // ============================================================================
 // PHI Detection & Non-PHI Sanitization for AI Egress
 // ============================================================================

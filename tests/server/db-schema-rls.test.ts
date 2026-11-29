@@ -49,6 +49,10 @@ describe("PostgreSQL Drizzle schema integrity", () => {
     "tasks_work_orders",
     "hmis_records",
     "audit_logs",
+    "portal_preferences",
+    "portal_requests",
+    "portal_messages",
+    "portal_documents",
   ];
 
   const tablesBySqlName = new Map(
@@ -132,13 +136,19 @@ describe("Drizzle SQL migrations, RLS policies, and audit immutability trigger",
     expect(tags).toContain("0002_org_invitations_and_plan_tier");
     expect(tags).toContain("0003_auth_tenant_dashboard_persistence");
     expect(tags).toContain("0004_rls_security_hardening");
+    expect(tags).toContain("0005_phase3_operational_persistence");
   });
 
-  it("hardens Supabase PostgREST roles, global table RLS, function search_path, and RLS initplans in 0004", () => {
+  it("hardens Supabase PostgREST roles, global table RLS, function search_path, and RLS initplans in 0004 and 0005", () => {
     const m0004 = fs.readFileSync(
       path.join(drizzleDir, "0004_rls_security_hardening.sql"),
       "utf8"
     );
+    const m0005 = fs.readFileSync(
+      path.join(drizzleDir, "0005_phase3_operational_persistence.sql"),
+      "utf8"
+    );
+    const hardenedSql = `${m0004}\n\n${m0005}`;
 
     // Guarded anon/authenticated privilege lockdown for both Supabase and vanilla Postgres
     expect(m0004).toContain("pg_catalog.pg_roles");
@@ -164,22 +174,43 @@ describe("Drizzle SQL migrations, RLS policies, and audit immutability trigger",
 
     // Initplan-wrapped current_setting across all tenant & bootstrap policies
     for (const tableName of TENANT_SCOPED_TABLES) {
-      expect(m0004, `Missing initplan-hardened policy for ${tableName}`).toContain(
-        `ON "public"."${tableName}"`
+      expect(hardenedSql, `Missing initplan-hardened policy for ${tableName}`).toMatch(
+        new RegExp(`ON (?:"public"\\.)?"${tableName}"`)
       );
     }
     expect(m0004).toContain("NULLIF((SELECT current_setting('app.current_org_id', true)), '')::uuid");
     expect(m0004).toContain("NULLIF((SELECT current_setting('app.current_user_id', true)), '')::uuid");
     expect(m0004).toContain("NULLIF((SELECT current_setting('app.invite_token_hash', true)), '')");
     expect(m0004).not.toMatch(/DISABLE ROW LEVEL SECURITY/i);
+
+    // Phase 3 operational parity & resident portal RLS in 0005
+    for (const portalTable of [
+      "portal_preferences",
+      "portal_requests",
+      "portal_messages",
+      "portal_documents",
+    ]) {
+      expect(m0005).toContain(`CREATE TABLE "${portalTable}"`);
+      expect(m0005).toContain(`ALTER TABLE "${portalTable}" ENABLE ROW LEVEL SECURITY;`);
+      expect(m0005).toContain(`ALTER TABLE "${portalTable}" FORCE ROW LEVEL SECURITY;`);
+      expect(m0005).toContain(`ON "${portalTable}"`);
+    }
+    expect(m0005).toContain("NULLIF((SELECT current_setting('app.current_org_id', true)), '')::uuid");
+    expect(m0005).not.toMatch(/DISABLE ROW LEVEL SECURITY/i);
   });
 
-  it("avoids concurrent Promise.all queries on a single pg transaction client in tenant-store-postgres", () => {
-    const pgStoreSource = fs.readFileSync(
+  it("avoids concurrent Promise.all queries on a single pg transaction client in Postgres stores", () => {
+    const pgTenantStoreSource = fs.readFileSync(
       path.join(projectRoot, "server", "db", "tenant-store-postgres.ts"),
       "utf8"
     );
-    expect(pgStoreSource).not.toMatch(/Promise\.(all|allSettled|race|any)\s*\(/);
+    expect(pgTenantStoreSource).not.toMatch(/Promise\.(all|allSettled|race|any)\s*\(/);
+
+    const pgOperationalStoreSource = fs.readFileSync(
+      path.join(projectRoot, "server", "db", "operational-store-postgres.ts"),
+      "utf8"
+    );
+    expect(pgOperationalStoreSource).not.toMatch(/Promise\.(all|allSettled|race|any)\s*\(/);
   });
 
   it("keeps 0003 migration aligned with schema columns, system roles seed, and narrow pre-tenant SELECT RLS", () => {

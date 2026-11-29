@@ -2,6 +2,13 @@ import crypto from "crypto";
 import { Type } from "@google/genai";
 import type Database from "better-sqlite3";
 import { Router, type Request, type Response } from "express";
+import {
+  OperationalStoreError,
+  resolveOperationalStore,
+  type OperationalStore,
+  type UpdateClientFields,
+} from "../db/operational-store.js";
+import { isDatabaseConnectionError } from "../db/postgres.js";
 import { getAuthContext, type AuthGuards } from "../middleware/auth.js";
 import type { RateLimiters } from "../middleware/rate-limit.js";
 import { extractRequestAuditContext } from "../middleware/request-context.js";
@@ -9,11 +16,8 @@ import { validate } from "../middleware/validate.js";
 import { getAiClient } from "../services/ai.js";
 import { createAuditService, type AuditService } from "../services/audit.js";
 import {
-  assignClientToCaseload,
-  ensureCaseloadSchema,
   formatMinimalClientLookupRow,
   hasOrgWideClientOverride,
-  verifyClientCaseloadAccess,
 } from "../services/caseload.js";
 import {
   decryptLegacyCompatible,
@@ -21,7 +25,7 @@ import {
   encryptField,
   encryptNullable,
   findPresentClientPhiFields,
-  isPhiEnabled,
+  isPhiEnabledAsync,
   PHI_DISABLED_MESSAGE,
   PhiCryptoError,
   sanitizeForAiPrompt,
@@ -102,6 +106,19 @@ function handleOutreachError(res: Response, error: unknown, fallbackMessage: str
       code: error.code,
     });
   }
+  if (error instanceof OperationalStoreError) {
+    return res.status(error.status).json({
+      error: error.message,
+      code: error.code,
+      ...(error.extra ?? {}),
+    });
+  }
+  if (isDatabaseConnectionError(error)) {
+    return res.status(503).json({
+      error: "Database is temporarily unavailable. Please try again shortly.",
+      code: "DATABASE_UNREACHABLE",
+    });
+  }
   console.error("[Outreach] Unexpected error:", error);
   return res.status(500).json({
     error: fallbackMessage,
@@ -110,19 +127,27 @@ function handleOutreachError(res: Response, error: unknown, fallbackMessage: str
 }
 
 export function createOutreachRouter(
-  db: Database.Database,
+  storeOrDb: OperationalStore | Database.Database,
   guards: AuthGuards,
   rateLimiters: RateLimiters,
   explicitAuditService?: AuditService
 ): Router {
+  const store = resolveOperationalStore(storeOrDb);
   const router = Router();
-  ensureCaseloadSchema(db);
-  const fallbackAuditService = createAuditService({ sqliteDb: db });
+  const fallbackAuditService = store.sqliteDb
+    ? createAuditService({ sqliteDb: store.sqliteDb })
+    : null;
 
-  const resolveAuditService = (req: Request): AuditService =>
-    explicitAuditService ??
-    (req.app?.locals?.auditService as AuditService | undefined) ??
-    fallbackAuditService;
+  const resolveAuditService = (req: Request): AuditService => {
+    const svc =
+      explicitAuditService ??
+      (req.app?.locals?.auditService as AuditService | undefined) ??
+      fallbackAuditService;
+    if (!svc) {
+      throw new Error("AuditService is required when running outreach router on PostgreSQL.");
+    }
+    return svc;
+  };
 
   const recordAudit = async (
     req: Request,
@@ -162,53 +187,7 @@ export function createOutreachRouter(
         const authContext = getAuthContext(res);
         const orgWide = hasOrgWideClientOverride(authContext);
 
-        const rawInteractions = orgWide
-          ? (db
-              .prepare(
-                `
-                SELECT o.*, c.firstName, c.lastName,
-                       u.firstName as user_firstName, u.lastName as user_lastName
-                FROM Outreach_Interactions o
-                LEFT JOIN Clients c ON o.client_id = c.id AND c.organization_id = ?
-                LEFT JOIN Users u ON o.user_id = u.id
-                WHERE o.organization_id = ?
-                ORDER BY o.created_at DESC
-              `
-              )
-              .all(authContext.organizationId, authContext.organizationId) as Array<
-              Record<string, unknown> & { notes?: string | null }
-            >)
-          : (db
-              .prepare(
-                `
-                SELECT o.*, c.firstName, c.lastName,
-                       u.firstName as user_firstName, u.lastName as user_lastName
-                FROM Outreach_Interactions o
-                LEFT JOIN Clients c ON o.client_id = c.id AND c.organization_id = ?
-                LEFT JOIN Users u ON o.user_id = u.id
-                WHERE o.organization_id = ?
-                  AND (
-                    o.user_id = ?
-                    OR o.client_id IS NULL
-                    OR c.assigned_case_manager_id = ?
-                    OR EXISTS (
-                      SELECT 1 FROM Case_Assignments ca
-                      WHERE ca.client_id = o.client_id
-                        AND ca.organization_id = o.organization_id
-                        AND ca.staff_user_id = ?
-                        AND ca.active = 1
-                    )
-                  )
-                ORDER BY o.created_at DESC
-              `
-              )
-              .all(
-                authContext.organizationId,
-                authContext.organizationId,
-                authContext.userId,
-                authContext.userId,
-                authContext.userId
-              ) as Array<Record<string, unknown> & { notes?: string | null }>);
+        const rawInteractions = await store.listOutreachInteractions(authContext, orgWide);
 
         const interactions = rawInteractions.map((row) => ({
           ...row,
@@ -250,7 +229,7 @@ export function createOutreachRouter(
         location_desc?: string | null;
       };
 
-      if (!isPhiEnabled(db, authContext.organizationId)) {
+      if (!(await isPhiEnabledAsync(store, authContext.organizationId))) {
         await recordAudit(req, {
           action: "PHI_AI_BLOCKED",
           resourceType: "outreach_draft",
@@ -339,59 +318,11 @@ export function createOutreachRouter(
         typeof extracted.lastName === "string" ? extracted.lastName.trim() : "";
 
       if (extractedFirst) {
-        const rows = db
-          .prepare(
-            `
-            SELECT
-              c.id,
-              c.firstName,
-              c.lastName,
-              COALESCE(c.status, 'active') as status,
-              c.primary_facility_id as facility_id,
-              l.name as facility_name,
-              CASE
-                WHEN c.assigned_case_manager_id = ? OR EXISTS (
-                  SELECT 1 FROM Case_Assignments ca
-                  WHERE ca.client_id = c.id
-                    AND ca.organization_id = c.organization_id
-                    AND ca.staff_user_id = ?
-                    AND ca.active = 1
-                ) THEN 1
-                ELSE 0
-              END as assigned_to_me
-            FROM Clients c
-            LEFT JOIN Locations l ON c.primary_facility_id = l.id AND l.organization_id = c.organization_id
-            WHERE c.organization_id = ?
-              AND LOWER(c.firstName) LIKE ?
-              ${extractedLast ? "AND LOWER(c.lastName) LIKE ?" : ""}
-            LIMIT 10
-          `
-          )
-          .all(
-            ...(extractedLast
-              ? [
-                  authContext.userId,
-                  authContext.userId,
-                  authContext.organizationId,
-                  `%${extractedFirst.toLowerCase()}%`,
-                  `%${extractedLast.toLowerCase()}%`,
-                ]
-              : [
-                  authContext.userId,
-                  authContext.userId,
-                  authContext.organizationId,
-                  `%${extractedFirst.toLowerCase()}%`,
-                ])
-          ) as Array<{
-          id: string;
-          firstName: string;
-          lastName: string;
-          status: string | null;
-          facility_id: string | null;
-          facility_name: string | null;
-          assigned_to_me: number;
-        }>;
-
+        const rows = await store.lookupClientsMinimal(authContext, {
+          firstName: extractedFirst,
+          lastName: extractedLast || undefined,
+          limit: 10,
+        });
         candidateMatches = rows.map(formatMinimalClientLookupRow);
       }
 
@@ -492,7 +423,7 @@ export function createOutreachRouter(
 
       const clientAction = body.clientAction ?? "none";
       const clientData = body.clientData ?? null;
-      const phiEnabled = isPhiEnabled(db, authContext.organizationId);
+      const phiEnabled = await isPhiEnabledAsync(store, authContext.organizationId);
 
       // Enforce non-PHI pilot gate if staff attempt to persist sensitive client PHI fields
       if (clientData) {
@@ -517,14 +448,15 @@ export function createOutreachRouter(
       let resolvedClientId: string | null = null;
 
       if (clientAction === "link" && body.client_id) {
-        const existingClient = db
-          .prepare("SELECT id, organization_id FROM Clients WHERE id = ?")
-          .get(body.client_id) as { id: string; organization_id: string } | undefined;
+        const existingClient = await store.getClientOrgStatus(
+          authContext.organizationId,
+          body.client_id
+        );
 
-        if (!existingClient) {
+        if (!existingClient.exists) {
           return res.status(404).json({ error: "Client not found.", code: "NOT_FOUND" });
         }
-        if (existingClient.organization_id !== authContext.organizationId) {
+        if (!existingClient.inOrganization || !existingClient.id) {
           return res.status(403).json({
             error: "Access denied: client belongs to a different organization.",
             code: "FORBIDDEN_TENANT",
@@ -535,7 +467,11 @@ export function createOutreachRouter(
 
         // If staff also requested updating the linked client's profile/PHI, enforce caseload isolation
         if (clientData) {
-          const access = verifyClientCaseloadAccess(db, authContext, existingClient.id);
+          const access = await store.verifyClientCaseloadAccess(
+            authContext,
+            existingClient.id,
+            hasOrgWideClientOverride(authContext)
+          );
           if (!access.ok) {
             await recordAudit(req, {
               action: "PHI_ACCESS_DENIED",
@@ -549,43 +485,40 @@ export function createOutreachRouter(
             });
           }
 
-          const updates: string[] = [];
-          const params: unknown[] = [];
+          const patch: UpdateClientFields = {};
+          let hasUpdates = false;
           if (clientData.gender) {
-            updates.push("gender = ?");
-            params.push(clientData.gender);
+            patch.gender = clientData.gender;
+            hasUpdates = true;
           }
           if (clientData.identity) {
-            updates.push("identity = ?");
-            params.push(clientData.identity);
+            patch.identity = clientData.identity;
+            hasUpdates = true;
           }
           if (clientData.phone) {
-            updates.push("phone = ?");
-            params.push(encryptNullable(clientData.phone));
+            patch.phone = encryptNullable(clientData.phone);
+            hasUpdates = true;
           }
           if (clientData.medical_issues) {
-            updates.push("medical_issues = ?");
-            params.push(encryptNullable(clientData.medical_issues));
+            patch.medical_issues = encryptNullable(clientData.medical_issues);
+            hasUpdates = true;
           }
           if (clientData.addictions) {
-            updates.push("addictions = ?");
-            params.push(encryptNullable(clientData.addictions));
+            patch.addictions = encryptNullable(clientData.addictions);
+            hasUpdates = true;
           }
           if (clientData.medications) {
-            updates.push("medications = ?");
-            params.push(encryptNullable(clientData.medications));
+            patch.medications = encryptNullable(clientData.medications);
+            hasUpdates = true;
           }
           const tags = normalizeStringList(clientData.tags);
           if (tags.length > 0) {
-            updates.push("tags = ?");
-            params.push(tags.join(", "));
+            patch.tags = tags.join(", ");
+            hasUpdates = true;
           }
 
-          if (updates.length > 0) {
-            params.push(resolvedClientId, authContext.organizationId);
-            db.prepare(
-              `UPDATE Clients SET ${updates.join(", ")} WHERE id = ? AND organization_id = ?`
-            ).run(...params);
+          if (hasUpdates) {
+            await store.updateClient(authContext.organizationId, resolvedClientId, patch);
 
             await recordAudit(req, {
               action: "PHI_WRITE",
@@ -602,36 +535,28 @@ export function createOutreachRouter(
         resolvedClientId = crypto.randomUUID();
         const tags = normalizeStringList(clientData.tags);
 
-        db.prepare(
-          `
-          INSERT INTO Clients (
-            id, organization_id, firstName, lastName, gender, identity,
-            phone, medical_issues, addictions, medications, tags,
-            assigned_case_manager_id, primary_facility_id, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-        `
-        ).run(
-          resolvedClientId,
-          authContext.organizationId,
-          clientData.firstName,
-          clientData.lastName?.trim() || "Unknown",
-          clientData.gender || null,
-          clientData.identity || null,
-          encryptNullable(clientData.phone),
-          encryptNullable(clientData.medical_issues),
-          encryptNullable(clientData.addictions),
-          encryptNullable(clientData.medications),
-          tags.length > 0 ? tags.join(", ") : null,
-          authContext.userId,
-          authContext.facilityId ?? null
-        );
-
-        assignClientToCaseload(db, {
+        await store.createClient({
+          id: resolvedClientId,
           organizationId: authContext.organizationId,
-          clientId: resolvedClientId,
-          staffUserId: authContext.userId,
-          facilityId: authContext.facilityId ?? null,
-          roleInCase: "primary",
+          firstName: clientData.firstName,
+          lastName: clientData.lastName?.trim() || "Unknown",
+          animalInfo: null,
+          summary: null,
+          dob: null,
+          gender: clientData.gender || null,
+          identity: clientData.identity || null,
+          phone: encryptNullable(clientData.phone),
+          email: null,
+          medicalIssues: encryptNullable(clientData.medical_issues),
+          addictions: encryptNullable(clientData.addictions),
+          medications: encryptNullable(clientData.medications),
+          hmisId: null,
+          imageUrl: null,
+          roiStatus: "None",
+          tags: tags.length > 0 ? tags.join(", ") : null,
+          assignedCaseManagerId: authContext.userId,
+          primaryFacilityId: authContext.facilityId ?? null,
+          status: "active",
           assignedBy: authContext.userId,
         });
 
@@ -650,24 +575,18 @@ export function createOutreachRouter(
       const servicesList = normalizeStringList(body.services_provided);
       const encryptedNotes = encryptField(body.note);
 
-      db.prepare(
-        `
-        INSERT INTO Outreach_Interactions (
-          id, organization_id, client_id, user_id, location_desc,
-          services_provided, notes, ai_assisted, confirmed_by, confirmed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-      `
-      ).run(
-        interactionId,
-        authContext.organizationId,
-        resolvedClientId,
-        authContext.userId,
-        body.location_desc?.trim() || "Unknown Location",
-        servicesList.length > 0 ? servicesList.join(", ") : null,
-        encryptedNotes,
-        options.aiAssisted ? 1 : 0,
-        authContext.userId
-      );
+      await store.createOutreachInteraction({
+        id: interactionId,
+        organizationId: authContext.organizationId,
+        facilityId: authContext.facilityId ?? null,
+        clientId: resolvedClientId,
+        userId: authContext.userId,
+        locationDesc: body.location_desc?.trim() || "Unknown Location",
+        servicesProvided: servicesList.length > 0 ? servicesList.join(", ") : null,
+        notes: encryptedNotes,
+        aiAssisted: options.aiAssisted,
+        confirmedBy: authContext.userId,
+      });
 
       await recordAudit(req, {
         action: "OUTREACH_LOG_CONFIRMED",
@@ -748,7 +667,11 @@ export function createOutreachRouter(
         const knownNames: string[] = [];
 
         if (clientId) {
-          const access = verifyClientCaseloadAccess(db, authContext, clientId);
+          const access = await store.verifyClientCaseloadAccess(
+            authContext,
+            clientId,
+            hasOrgWideClientOverride(authContext)
+          );
           if (!access.ok || !access.client) {
             if (access.code === "FORBIDDEN_CASELOAD") {
               await recordAudit(req, {
@@ -783,7 +706,7 @@ export function createOutreachRouter(
         const rawNotes = (caseNotes ?? "").trim();
         const manualResources = selectManualResources(rawNotes, needs);
         const phiCheck = detectPhiInText(rawNotes, knownNames);
-        const phiEnabled = isPhiEnabled(db, authContext.organizationId);
+        const phiEnabled = await isPhiEnabledAsync(store, authContext.organizationId);
 
         if (phiCheck.hasPhi && !phiEnabled) {
           await recordAudit(req, {
